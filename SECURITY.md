@@ -2,10 +2,14 @@
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately, through GitHub's
-[private vulnerability reporting](https://github.com/RADIUS-as-a-Service/dot1x-diag-agent/security/advisories/new)
-for this repository - not in a public issue. (Until the repository is public, report through RADIUSaaS support.) Include the agent version (`.VERSION` in the script header), what you
-found and how to reproduce it.
+If you have discovered a security issue in the Identity Inspector agent or any other part of RADIUSaaS, please
+contact [RADIUSaaS support](https://support.radiusaas.com/support/tickets/new?ticket_form=technical_support_request_%28radiusaas%29) and describe your findings. Please
+do not report it in a public issue.
+
+If you find security bugs in third-party components that the agent uses, for example Windows or PowerShell, you can
+also contact our support. In these cases, we'll try to find ways for the agent to work around the security issues
+until the original vendor has fixed the issue. Note that you should also contact the original vendor in this case to
+allow them to fix this issue.
 
 ## Supported versions
 
