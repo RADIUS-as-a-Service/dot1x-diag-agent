@@ -81,10 +81,10 @@ A release is signed with glueckkanja AG's code-signing certificate and published
 breaks the signature, so the script is only changed for a new release. The release notes are in the script's
 `.RELEASENOTES`.
 
-## Contributing and security
+## Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see [SECURITY.md](SECURITY.md). For help with a
-login problem, contact RADIUSaaS support.
+To report a vulnerability, see [SECURITY.md](SECURITY.md). For help with a login problem, contact
+[RADIUSaaS support](https://support.radiusaas.com/support/tickets/new?ticket_form=technical_support_request_%28radiusaas%29).
 
 ## License
 
