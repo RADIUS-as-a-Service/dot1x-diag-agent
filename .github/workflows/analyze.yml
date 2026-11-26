@@ -1,0 +1,48 @@
+# PSScriptAnalyzer over the whole repository, as a SARIF file. CI's Gallery checks are the gate; this is the report.
+# The SARIF goes to GitHub code scanning only when the repository variable CODE_SCANNING is 'true': code scanning on
+# an internal or private repository needs GitHub Advanced Security, so the upload is off until it is available (or
+# the repository is public). The file is always kept as a workflow artifact.
+name: Analyze PowerShell
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  analyze:
+    name: PSScriptAnalyzer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read         # check out the repository
+      actions: read          # upload-sarif reads the run's details on a private or internal repository
+      security-events: write # upload the SARIF to code scanning
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run PSScriptAnalyzer
+        uses: microsoft/psscriptanalyzer-action@6b2948b1944407914a58661c49941824d149734f # v1.1
+        with:
+          path: ./
+          recurse: true
+          settings: ./PSScriptAnalyzerSettings.psd1
+          output: results.sarif
+
+      - name: Keep the SARIF file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: psscriptanalyzer-sarif
+          path: results.sarif
+
+      - name: Upload to code scanning
+        if: github.ref == 'refs/heads/main' && vars.CODE_SCANNING == 'true'
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: results.sarif
+          category: PSScriptAnalyzer

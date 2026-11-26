@@ -1,0 +1,7 @@
+# The signed script is the Windows checkout of these files: CRLF everywhere, so the published bytes can be rebuilt
+# from the repository whatever core.autocrlf says.
+*.ps1  text eol=crlf
+*.psd1 text eol=crlf
+*.json text eol=lf
+*.yml  text eol=lf
+*.md   text eol=lf

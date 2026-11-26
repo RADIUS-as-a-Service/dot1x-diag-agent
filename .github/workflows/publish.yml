@@ -1,0 +1,221 @@
+# Signs IdentityInspector.ps1 with glueckkanja AG's code-signing certificate (Azure Key Vault) and publishes it to the
+# PowerShell Gallery, then tags the commit v<version>. Run by hand from main. Unticked "publish", it only tests, signs
+# and verifies, and keeps the signed script as an artifact.
+#
+# Set up once (repository Settings -> Environments). The "main only" rule below is a convenience: a branch can edit
+# this file, so the real control is each environment's deployment-branch policy, set to main only.
+#   AzureC4A8CodeSigning  deployment branches: main. Variables CODE_SIGN_CLIENT_ID (the Entra app whose federated
+#                         credential names this repository's environment AzureC4A8CodeSigning - check the subject
+#                         format the organisation issues, it may use immutable IDs) and CODE_SIGN_CERTIFICATE_NAME.
+#   PsGalleryPublication  deployment branches: main; required reviewers; secret PSGalleryAPIKey (scoped to the
+#                         IdentityInspector package).
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish to the PowerShell Gallery (unticked: sign and verify only)'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  sign:
+    name: Sign
+    needs: test
+    runs-on: windows-latest # AzureSignTool and the PowerShell signature check need Windows
+    environment: AzureC4A8CodeSigning
+    permissions:
+      id-token: write # the OIDC token for the Azure login
+      contents: read  # check out the repository, read tags
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    env:
+      CODE_SIGN_TENANT_ID: a53834b7-42bc-46a3-b004-369735c3acf9 # c4a8.onmicrosoft.com
+      CODE_SIGN_KEY_VAULT_URL: https://kv-c4a8-code-signing-prd.vault.azure.net
+      CODE_SIGN_TIMESTAMP_URL: http://timestamp.acs.microsoft.com
+      CODE_SIGN_CLIENT_ID: ${{ vars.CODE_SIGN_CLIENT_ID }}
+      CODE_SIGN_CERTIFICATE_NAME: ${{ vars.CODE_SIGN_CERTIFICATE_NAME }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Gallery refuses a version it already has, and a tag must name one release only: stop before signing.
+      - name: Read the version
+        id: version
+        shell: pwsh
+        run: |
+          if (-not $env:CODE_SIGN_CLIENT_ID -or -not $env:CODE_SIGN_CERTIFICATE_NAME) {
+            Write-Host '::error::Set CODE_SIGN_CLIENT_ID and CODE_SIGN_CERTIFICATE_NAME on the AzureC4A8CodeSigning environment.'; exit 1
+          }
+          $v = "$((Test-ScriptFileInfo -Path ./IdentityInspector.ps1).Version)"
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { Write-Host "::error::The script's version '$v' is not major.minor.patch."; exit 1 }
+          # Only a 404 means "no such tag"; any other failure (rights, network, rate limit) stops the run.
+          $answer = gh api -i "repos/$env:GITHUB_REPOSITORY/git/ref/tags/v$v" 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0) { Write-Host "::error::Tag v$v exists already: this version was released. Change the version first."; exit 1 }
+          if ($answer -notmatch '(?m)^HTTP/\S+ 404') { Write-Host "::error::Could not check for tag v${v}: $answer"; exit 1 }
+          $LASTEXITCODE = 0
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Signing IdentityInspector $v"
+
+      - name: Install AzureSignTool
+        run: dotnet tool install --no-cache --global AzureSignTool --version 7.0.1
+
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          tenant-id: ${{ env.CODE_SIGN_TENANT_ID }}
+          client-id: ${{ env.CODE_SIGN_CLIENT_ID }}
+          allow-no-subscriptions: true
+
+      # The Key Vault token is fetched in this step and lives only in it.
+      - name: Sign
+        shell: pwsh
+        run: |
+          $kv = az account get-access-token --scope https://vault.azure.net/.default --query accessToken --output tsv
+          if (-not $kv) { Write-Host '::error::No Key Vault token.'; exit 1 }
+          Write-Host "::add-mask::$kv"
+          Copy-Item ./IdentityInspector.ps1 "$env:RUNNER_TEMP/unsigned.ps1"
+          azuresigntool.exe sign `
+            --azure-key-vault-url "$env:CODE_SIGN_KEY_VAULT_URL" `
+            --azure-key-vault-accesstoken "$kv" `
+            --azure-key-vault-certificate "$env:CODE_SIGN_CERTIFICATE_NAME" `
+            --file-digest sha256 `
+            --timestamp-rfc3161 "$env:CODE_SIGN_TIMESTAMP_URL" `
+            --timestamp-digest sha256 `
+            ./IdentityInspector.ps1
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::Signing failed.'; exit 1 }
+
+      - name: Azure logout
+        if: always()
+        shell: pwsh
+        run: |
+          az logout 2>$null
+          az cache purge 2>$null
+          az account clear 2>$null
+          exit 0
+
+      # The signed file must be the tested file plus a signature block: valid, timestamped, by glueckkanja AG, and
+      # still a Gallery script with the same version. Checked under both editions.
+      - name: Verify the signed script
+        id: verify
+        shell: pwsh
+        run: |
+          # Compared as bytes: the tested bytes must come first, unchanged, then only ASCII signature lines.
+          $signed = [IO.File]::ReadAllBytes((Resolve-Path ./IdentityInspector.ps1))
+          $unsigned = [IO.File]::ReadAllBytes("$env:RUNNER_TEMP/unsigned.ps1")
+          if ($signed.Length -le $unsigned.Length) { Write-Host '::error::The signed file is not longer than the tested one.'; exit 1 }
+          for ($i = 0; $i -lt $unsigned.Length; $i++) {
+            if ($signed[$i] -ne $unsigned[$i]) { Write-Host "::error::The signed file differs from the tested file at byte $i."; exit 1 }
+          }
+          $rest = [Text.Encoding]::ASCII.GetString($signed, $unsigned.Length, $signed.Length - $unsigned.Length)
+          if (@($signed[$unsigned.Length..($signed.Length - 1)] | Where-Object { $_ -gt 127 }).Count -or
+              $rest -notmatch '^(\r?\n)?# SIG # Begin signature block\r?\n' -or $rest -notmatch '# SIG # End signature block\r?\n?$') {
+            Write-Host '::error::Unexpected content after the script.'; exit 1
+          }
+          $sig = Get-AuthenticodeSignature ./IdentityInspector.ps1
+          if ($sig.Status -ne 'Valid') { Write-Host "::error::Signature status $($sig.Status): $($sig.StatusMessage)"; exit 1 }
+          if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)O="?glueckkanja AG"?(,|$)') { Write-Host "::error::Signed by '$($sig.SignerCertificate.Subject)', not glueckkanja AG."; exit 1 }
+          if (-not $sig.TimeStamperCertificate) { Write-Host '::error::The signature has no timestamp.'; exit 1 }
+          $v = "$((Test-ScriptFileInfo -Path ./IdentityInspector.ps1).Version)"
+          if ($v -ne '${{ steps.version.outputs.version }}') { Write-Host "::error::The signed script reads version $v."; exit 1 }
+          $sha = (Get-FileHash ./IdentityInspector.ps1 -Algorithm SHA256).Hash
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "Signed by $($sig.SignerCertificate.Subject), SHA256 $sha"
+
+      - name: Verify under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $sig = Get-AuthenticodeSignature ./IdentityInspector.ps1
+          if ($sig.Status -ne 'Valid') { Write-Host "::error::Windows PowerShell 5.1: signature status $($sig.Status)"; exit 1 }
+          $null = Test-ScriptFileInfo -Path ./IdentityInspector.ps1
+          Write-Host 'Valid under Windows PowerShell 5.1.'
+
+      - name: Keep the signed script
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: IdentityInspector-${{ steps.version.outputs.version }}-signed
+          path: ./IdentityInspector.ps1
+          if-no-files-found: error
+
+  publish:
+    name: Publish to the PowerShell Gallery
+    needs: sign
+    if: inputs.publish
+    runs-on: windows-latest
+    environment: PsGalleryPublication
+    permissions:
+      contents: write # create the release tag
+    env:
+      VERSION: ${{ needs.sign.outputs.version }}
+      SHA256: ${{ needs.sign.outputs.sha256 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the signed script
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: IdentityInspector-${{ needs.sign.outputs.version }}-signed
+          path: ./signed
+
+      - name: Check it again
+        shell: pwsh
+        run: |
+          $f = './signed/IdentityInspector.ps1'
+          if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $env:SHA256) { Write-Host '::error::The artifact is not the file the sign job verified.'; exit 1 }
+          $sig = Get-AuthenticodeSignature $f
+          if ($sig.Status -ne 'Valid') { Write-Host "::error::Signature status $($sig.Status)"; exit 1 }
+          if (Find-PSResource -Name IdentityInspector -Version $env:VERSION -Repository PSGallery -ErrorAction SilentlyContinue) {
+            Write-Host "::error::IdentityInspector $env:VERSION is on the Gallery already."; exit 1
+          }
+
+      - name: Publish
+        shell: pwsh
+        env:
+          PSGALLERY_API_KEY: ${{ secrets.PSGalleryAPIKey }}
+        run: |
+          if (-not $env:PSGALLERY_API_KEY) { Write-Host '::error::Set the secret PSGalleryAPIKey on the PsGalleryPublication environment.'; exit 1 }
+          Publish-PSResource -Path ./signed/IdentityInspector.ps1 -Repository PSGallery -ApiKey $env:PSGALLERY_API_KEY -ErrorAction Stop
+          Write-Host "Published IdentityInspector $env:VERSION."
+
+      # What the Gallery serves must be the verified file. The Gallery validates a new package for a few minutes
+      # before it is listed, so this waits up to 15 minutes.
+      - name: Check what the Gallery serves
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'from-gallery'
+          for ($try = 1; $try -le 30; $try++) {
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue; $null = New-Item $dir -ItemType Directory
+            try { Save-PSResource -Name IdentityInspector -Version $env:VERSION -Repository PSGallery -Path $dir -TrustRepository -ErrorAction Stop } catch {}
+            $f = Get-ChildItem $dir -Recurse -Filter IdentityInspector.ps1 | Select-Object -First 1
+            if ($f) { break }
+            Start-Sleep -Seconds 30
+          }
+          if (-not $f) { Write-Host "::error::IdentityInspector $env:VERSION is not downloadable from the Gallery after 15 minutes - check it there before tagging."; exit 1 }
+          if ((Get-FileHash $f.FullName -Algorithm SHA256).Hash -ne $env:SHA256) { Write-Host '::error::The Gallery serves a different file than the one signed.'; exit 1 }
+          $sig = Get-AuthenticodeSignature $f.FullName
+          if ($sig.Status -ne 'Valid') { Write-Host "::error::The Gallery's copy: signature status $($sig.Status)"; exit 1 }
+          Write-Host 'The Gallery serves the signed file.'
+
+      - name: Tag the release
+        shell: pwsh
+        run: |
+          gh api "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/v$env:VERSION" -f "sha=$env:GITHUB_SHA" --silent
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Published, but the tag v$env:VERSION could not be created - create it by hand on $env:GITHUB_SHA."; exit 1 }
+          Write-Host "Tagged $env:GITHUB_SHA as v$env:VERSION."

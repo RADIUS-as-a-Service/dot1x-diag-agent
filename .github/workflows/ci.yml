@@ -1,0 +1,74 @@
+# The agent's tests, under both PowerShell editions it runs on. Runs on every pull request and push to main, and is
+# called by publish.yml before anything is signed.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  agent:
+    name: Agent (PowerShell 7 and 5.1)
+    runs-on: windows-latest
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Windows PowerShell 5.1 decodes a script without a byte order mark in the machine's code page: one non-ASCII
+      # character breaks the agent on a non-English Windows.
+      - name: Pure ASCII
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($f in @('IdentityInspector.ps1', 'PSScriptAnalyzerSettings.psd1') + @(Get-ChildItem tests -Filter *.ps1 | ForEach-Object { "tests/$($_.Name)" })) {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $PWD $f))
+            if (@($bytes | Where-Object { $_ -gt 127 }).Count) { $bad += $f }
+          }
+          if ($bad) { Write-Host "::error title=Non-ASCII characters::$($bad -join ', ') must stay pure ASCII."; exit 1 }
+          Write-Host 'All PowerShell files are pure ASCII.'
+
+      # Test-AgentLogic.ps1 parse-checks the agent first, so each run is also that edition's parse gate. It runs
+      # Test-AgentTrigger.ps1 and Test-AgentWatch.ps1 in the same edition.
+      - name: Agent logic tests - PowerShell 7
+        shell: pwsh
+        run: |
+          $out = & pwsh -NoProfile -File tests/Test-AgentLogic.ps1 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch 'ALL AGENT LOGIC TESTS PASS') { Write-Host '::error::Agent logic tests failed under PowerShell 7.'; exit 1 }
+
+      - name: Agent logic tests - Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Test-AgentLogic.ps1 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch 'ALL AGENT LOGIC TESTS PASS') { Write-Host '::error::Agent logic tests failed under Windows PowerShell 5.1.'; exit 1 }
+
+      # The PowerShell Gallery's own checks of a script: its header, its help and PSScriptAnalyzer. The analyzer
+      # version is pinned so a new rule set cannot fail a pull request by surprise.
+      - name: Gallery checks - PowerShell 7
+        shell: pwsh
+        run: |
+          Install-PSResource -Name PSScriptAnalyzer -Version '[1.25.0]' -Repository PSGallery -TrustRepository -Quiet
+          $out = & pwsh -NoProfile -File tests/Test-GalleryReady.ps1 -AnalyzerVersion 1.25.0 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch 'ALL GALLERY CHECKS PASS') { Write-Host '::error::Gallery checks failed under PowerShell 7.'; exit 1 }
+
+      - name: Gallery checks - Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Test-GalleryReady.ps1 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch 'ALL GALLERY CHECKS PASS') { Write-Host '::error::Gallery checks failed under Windows PowerShell 5.1.'; exit 1 }

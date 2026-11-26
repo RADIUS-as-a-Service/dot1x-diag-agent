@@ -1,0 +1,24 @@
+{
+  "comment": "Agent codes as a customer may type or paste them, and how BOTH the portal's code check and the agent (ConvertFrom-AgentCode in IdentityInspector.ps1) must read them. code null = not a code. Used by the portal's tests (server side) and tests/Test-AgentLogic.ps1.",
+  "cases": [
+    { "in": "7QK4-M2XD-9HPT", "code": "7QK4-M2XD-9HPT", "environment": "production" },
+    { "in": "7qk4-m2xd-9hpt", "code": "7QK4-M2XD-9HPT", "environment": "production" },
+    { "in": " 7QK4 M2XD 9HPT ", "code": "7QK4-M2XD-9HPT", "environment": "production" },
+    { "in": "7QK4M2XD9HPT", "code": "7QK4-M2XD-9HPT", "environment": "production" },
+    { "in": "7QK4-M2XD-9HPT\r\n", "code": "7QK4-M2XD-9HPT", "environment": "production" },
+    { "in": "OOOO-IIII-LLLL", "code": "0000-1111-1111", "environment": "production" },
+    { "in": "UAT-7QK4-M2XD-9HPT", "code": "UAT-7QK4-M2XD-9HPT", "environment": "uat" },
+    { "in": "uat-7qk4-m2xd-9hpt", "code": "UAT-7QK4-M2XD-9HPT", "environment": "uat" },
+    { "in": "UAT7QK4M2XD9HPT", "code": "UAT-7QK4-M2XD-9HPT", "environment": "uat" },
+    { "in": "UAT 7QK4 M2XD 9HPT", "code": "UAT-7QK4-M2XD-9HPT", "environment": "uat" },
+    { "in": "7QK4-M2XD-9HPU", "code": null },
+    { "in": "7QK4-M2XD-9HP", "code": null },
+    { "in": "7QK4-M2XD-9HPTX", "code": null },
+    { "in": "7QK4_M2XD_9HPT", "code": null },
+    { "in": "PROD-7QK4-M2XD-9HPT", "code": null },
+    { "in": "UAT-", "code": null },
+    { "in": "UAT-UAT-7QK4-M2XD", "code": null },
+    { "in": "", "code": null },
+    { "in": "<i>7QK4M2XD9HPT</i>", "code": null }
+  ]
+}

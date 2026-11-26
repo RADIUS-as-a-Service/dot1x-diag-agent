@@ -1,0 +1,17 @@
+# Capture output and results files - they hold device data and never belong in the repository.
+8021x-capture/
+*.etl
+8021x-packets.txt
+pktmon-*.json
+preflight-*.json
+events-*.json
+IdentityInspector-results-*.zip
+IdentityInspector.config.json
+README.txt
+
+# Analyzer and editor output
+results.sarif
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
