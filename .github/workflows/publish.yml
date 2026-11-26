@@ -29,7 +29,7 @@ jobs:
   test:
     name: Tests
     if: github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/ci.yml
+    uses: $/.github/workflows/ci.yml
     permissions:
       contents: read
 
@@ -117,6 +117,8 @@ jobs:
       - name: Verify the signed script
         id: verify
         shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: |
           # Compared as bytes: the tested bytes must come first, unchanged, then only ASCII signature lines.
           $signed = [IO.File]::ReadAllBytes((Resolve-Path ./IdentityInspector.ps1))
@@ -135,7 +137,7 @@ jobs:
           if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)O="?glueckkanja AG"?(,|$)') { Write-Host "::error::Signed by '$($sig.SignerCertificate.Subject)', not glueckkanja AG."; exit 1 }
           if (-not $sig.TimeStamperCertificate) { Write-Host '::error::The signature has no timestamp.'; exit 1 }
           $v = "$((Test-ScriptFileInfo -Path ./IdentityInspector.ps1).Version)"
-          if ($v -ne '${{ steps.version.outputs.version }}') { Write-Host "::error::The signed script reads version $v."; exit 1 }
+          if ($v -ne $env:EXPECTED_VERSION) { Write-Host "::error::The signed script reads version $v."; exit 1 }
           $sha = (Get-FileHash ./IdentityInspector.ps1 -Algorithm SHA256).Hash
           "sha256=$sha" >> $env:GITHUB_OUTPUT
           Write-Host "Signed by $($sig.SignerCertificate.Subject), SHA256 $sha"
