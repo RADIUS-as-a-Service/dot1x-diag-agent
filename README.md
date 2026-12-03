@@ -38,16 +38,33 @@ the device), `-WatchMinutes` (capture until a login is slow) and `-NoTrigger` (p
 
 ## What it collects and where it goes
 
-- **Collected:** the EAP-TLS handshake frames (pktmon, filtered to 802.1X traffic), certificate metadata, the Wi-Fi
-  and wired 802.1X profiles' settings, the certificate stores, the network adapters, the TPM's firmware version, the
-  Windows policy that keeps Wi-Fi off while Ethernet is connected, and the Windows event logs EapHost, EapMethods
-  RasTls, WLAN-AutoConfig, Wired-AutoConfig, CAPI2 and Schannel. Event logs can hold the user names (UPNs) of logins.
-  Wi-Fi passwords are never read or sent.
+- **Collected:**
+  - 802.1X (EAPOL) frames only, from every network adapter, with the MAC addresses in them: the EAP identity and the
+    certificates of the login, and the key handshake of each Wi-Fi network the device joins or hosts during the
+    capture (for a network with a shared password, it can be used to guess that password offline). pktmon is
+    filtered to 802.1X traffic: if the filter cannot be set, the agent stops before capturing, and a capture that
+    holds anything else is deleted, not sent.
+  - This device's certificates and trusted root certificates; the names and settings of all saved Wi-Fi networks,
+    and the wired 802.1X profiles.
+  - The network adapters, with their MAC and IP addresses, the network drivers installed, and whether another tool,
+    such as Microsoft Defender for Endpoint, is using pktmon; the TPM's manufacturer and firmware version; the
+    Windows policy that keeps Wi-Fi off while Ethernet is connected.
+  - The computer name, Windows version, domain membership and the Windows account that runs the agent.
+  - Windows event logs of the last 24 hours (EapHost, EapMethods-RasTls, WLAN-AutoConfig, Wired-AutoConfig,
+    Schannel) and CAPI2 during the capture. They can contain user names (UPNs), the names and access-point MAC
+    addresses of networks this device connected to, and the servers its programs connected to, with the programs'
+    names.
+
+  No passwords or user content are collected.
 - **Sent to:** Identity Inspector only, over HTTPS, hosted in Microsoft Azure West Europe. The two upload addresses
   (production and test) are written into this script; a code or a settings file can only choose between them, never
-  name another one. See [docs/INTERFACE.md](docs/INTERFACE.md).
-- **Data controller:** glueckkanja AG. Retention: 90 days. The files the agent saves on the device are deleted after a
-  successful upload.
+  name another one. See [docs/INTERFACE.md](docs/INTERFACE.md). The analysis server checks the login's certificates
+  for revocation with the OCSP responders they name, and may download their issuing CAs' certificates from the
+  addresses they name; those requests carry no more than the certificates' serial numbers and issuers.
+- **Data controller:** glueckkanja AG. Retention: 90 days after upload. The agent deletes the files it saved on the
+  device after a successful upload, and when it stops before sending anything; they are kept if the upload fails (for
+  manual delivery) or if the run is interrupted. A results file made for a computer without internet is kept and
+  marked as sent.
 
 The agent shows a notice before it captures. To start a new login it restarts the 802.1X services (EapHost,
 dot3svc, wlansvc) and, if needed, the Wi-Fi adapter, so the network drops briefly (`-NoTrigger` captures without

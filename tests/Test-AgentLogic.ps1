@@ -53,7 +53,14 @@ $want = @("Get-WlanProfileNames", "ConvertFrom-WlanProfileXml", "New-UnreadableW
           # v5.45: the profile's prompt for an untrusted server, and the Capture Plan's network name
           "Get-ServerPromptSetting", "Get-WifiPlanName",
           # v5.48: the trigger's target profiles
-          "Get-TriggerTargets")
+          "Get-TriggerTargets",
+          # v5.58: the line after the first wait when the device was on a target before the restart
+          "Get-WasOnTargetLine",
+          # v5.59: the event logs put back after any stop, and the 802.1X filter alone
+          "Restore-Capi2Log", "Restore-SupplicantLogs", "Get-PktmonFilterCount", "Stop-AgentRun", "Save-KitResults", "Get-DecodeTraceResult",
+          "Register-NetFailsafe", "Remove-NetFailsafe", "Remove-LeftoverText", "Test-LeftoverTextHeld", "Write-DecodeErrorJson",
+          # v5.62: EAP method names by IANA number, and each pinned root hash with the element it came from
+          "Get-EapMethodName", "Get-TrustedRootHashes", "Test-PlanWiredEapTls")
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
         Where-Object { $want -contains $_.Name }
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
@@ -137,7 +144,7 @@ $p = ConvertFrom-WlanProfileXml -Xml ([xml]$tls) -Name "LAB-EAPTLS"
 Check "2h EAP-TLS (Intune shape): 802.1X detected across namespaces" ($p.oneXEnabled -eq $true) ""
 Check "2i EAP-TLS: EapMethod Type 13 (not the Config/Eap Type)" ($p.eapType -eq 13 -and $p.eapTypeName -eq "EAP-TLS") "$($p.eapType) $($p.eapTypeName)"
 Check "2j EAP-TLS: CertificateStore credential source" ($p.credentialSource -eq "CertificateStore") $p.credentialSource
-Check "2k EAP-TLS: both pinned roots, normalized, 20 bytes" ((@($p.trustedRootCAHashes | ForEach-Object { $_.hex }) -join ",") -eq "AABBCCDDEEFF00112233445566778899AABBCCDD,0102030405060708090A0B0C0D0E0F1011121314" -and @($p.trustedRootCAHashes | Where-Object { $_.bytes -ne 20 }).Count -eq 0) ((@($p.trustedRootCAHashes | ForEach-Object { $_.hex })) -join ",")
+Check "2k EAP-TLS: both pinned roots, normalized, 20 bytes, each from TrustedRootCA" ((@($p.trustedRootCAHashes | ForEach-Object { $_.hex }) -join ",") -eq "AABBCCDDEEFF00112233445566778899AABBCCDD,0102030405060708090A0B0C0D0E0F1011121314" -and @($p.trustedRootCAHashes | Where-Object { $_.bytes -ne 20 }).Count -eq 0 -and @($p.trustedRootCAHashes | Where-Object { $_.element -ne "TrustedRootCA" }).Count -eq 0) ((@($p.trustedRootCAHashes | ForEach-Object { "$($_.hex):$($_.element)" })) -join ",")
 Check "2l EAP-TLS: issuer filter + IssuerHash, EKU filter" ($p.certIssuerFilter -eq $true -and (@($p.certIssuerHashes) -join "") -eq "11223344556677889900AABBCCDDEEFF11223344" -and $p.certEkuFilter -eq $true) ""
 Check "2m EAP-TLS: server names split" ((@($p.serverNames) -join "|") -eq "radius.lab.example|*.lab.example") ((@($p.serverNames)) -join "|")
 Check "2n EAP-TLS: no issues, status OK" (@($p.issues).Count -eq 0 -and $p.status -eq "OK") ($p.status + " " + ((@($p.issues)) -join "; "))
@@ -160,6 +167,24 @@ $hot = ConvertFrom-WlanProfileXml -Xml ([xml]($psk -replace '<connectionMode>aut
 $gp = New-UnreadableWlanProfile -Name "CORP-GP" -GroupPolicy $true
 $mw = @(Get-ManualWifiProfiles -Profiles @(,@($man, $hot, $gp, (ConvertFrom-WlanProfileXml -Xml ([xml]$tls) -Name "AUTO-ONE"))))
 Check "2s Get-ManualWifiProfiles: only readable 802.1X profiles set to manual (not a hotspot, not an unreadable one), from the nested [[...]] shape too" (($mw -join "|") -eq "LAB-EAPTLS" -and @(Get-ManualWifiProfiles -Profiles $null).Count -eq 0 -and @(Get-ManualWifiProfiles -Profiles @($man)).Count -eq 1) ($mw -join "|")
+# v5.62: TEAP is EAP type 55 (RFC 7170; Microsoft's WPA3-Enterprise TEAP profile sample carries Type 55), and the
+# profile nests the methods it runs inside its tunnel - here an inner EAP-TLS method with its own server validation.
+# The outer EapMethod Type names the method, and each pinned hash records its element, so TEAP's own TrustedRootCAHash
+# (SHA256 by Microsoft's TEAP schema) stays apart from the inner method's TrustedRootCA (SHA1). Values are made up.
+$teapRoot = "ab" * 32; $innerRoot = "cd" * 20
+$teapXml = '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>Contoso-TEAP</name><SSIDConfig><SSID><name>Contoso-TEAP</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>WPA3ENT</authentication><encryption>GCMP256</encryption><useOneX>true</useOneX></authEncryption><OneX xmlns="http://www.microsoft.com/networking/OneX/v1"><EAPConfig><EapHostConfig xmlns="http://www.microsoft.com/provisioning/EapHostConfig"><EapMethod><Type xmlns="http://www.microsoft.com/provisioning/EapCommon">55</Type><VendorId xmlns="http://www.microsoft.com/provisioning/EapCommon">0</VendorId><VendorType xmlns="http://www.microsoft.com/provisioning/EapCommon">0</VendorType><AuthorId xmlns="http://www.microsoft.com/provisioning/EapCommon">311</AuthorId></EapMethod><Config><EapTeap xmlns="http://www.microsoft.com/provisioning/EapTeapConnectionPropertiesV1"><ServerValidation><ServerNames>radius.contoso.example</ServerNames><TrustedRootCAHash>' + $teapRoot + '</TrustedRootCAHash><DownloadTrustedServerRoot>false</DownloadTrustedServerRoot><DisablePrompt>true</DisablePrompt></ServerValidation><Phase2Authentication><InnerMethodConfig><EapHostConfig xmlns="http://www.microsoft.com/provisioning/EapHostConfig"><EapMethod><Type xmlns="http://www.microsoft.com/provisioning/EapCommon">13</Type><VendorId xmlns="http://www.microsoft.com/provisioning/EapCommon">0</VendorId><VendorType xmlns="http://www.microsoft.com/provisioning/EapCommon">0</VendorType><AuthorId xmlns="http://www.microsoft.com/provisioning/EapCommon">0</AuthorId></EapMethod><Config><Eap xmlns="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1"><Type>13</Type><EapType xmlns="http://www.microsoft.com/provisioning/EapTlsConnectionPropertiesV1"><CredentialsSource><CertificateStore><SimpleCertSelection>true</SimpleCertSelection></CertificateStore></CredentialsSource><ServerValidation><DisableUserPromptForServerValidation>false</DisableUserPromptForServerValidation><ServerNames></ServerNames><TrustedRootCA>' + $innerRoot + '</TrustedRootCA></ServerValidation></EapType></Eap></Config></EapHostConfig></InnerMethodConfig></Phase2Authentication></EapTeap></Config></EapHostConfig></EAPConfig></OneX></security></MSM></WLANProfile>'
+$p = ConvertFrom-WlanProfileXml -Xml ([xml]$teapXml) -Name "Contoso-TEAP"
+$hs = @($p.trustedRootCAHashes)
+Check "2t TEAP: the outer EapMethod Type 55 names the method TEAP (not the inner EAP-TLS method's 13)" ($p.eapType -eq 55 -and $p.eapTypeName -eq "TEAP") "$($p.eapType) $($p.eapTypeName)"
+Check "2u TEAP: each pinned hash records its element - TEAP's own TrustedRootCAHash (32 bytes) apart from the inner method's TrustedRootCA (20 bytes)" ($hs.Count -eq 2 -and $hs[0].element -eq "TrustedRootCAHash" -and $hs[0].bytes -eq 32 -and $hs[0].hex -eq $teapRoot.ToUpper() -and $hs[1].element -eq "TrustedRootCA" -and $hs[1].bytes -eq 20 -and $hs[1].hex -eq $innerRoot.ToUpper()) ((@($hs | ForEach-Object { "$($_.element):$($_.bytes)" })) -join ",")
+Check "2v TEAP: the outer method's DisablePrompt is the prompt setting (not the inner method's false)" ($p.disableUserPromptForServerValidation -eq $true) "$($p.disableUserPromptForServerValidation)"
+$fast = ConvertFrom-WlanProfileXml -Xml ([xml]($tls -replace '>13</Type>', '>43</Type>')) -Name "x"
+Check "2w EAP type 43 is EAP-FAST, not TEAP; methods are named by their IANA number" ($fast.eapType -eq 43 -and $fast.eapTypeName -eq "EAP-FAST" -and ((@(13, 21, 25, 43, 55, 99) | ForEach-Object { Get-EapMethodName -Type $_ }) -join "|") -eq "EAP-TLS|EAP-TTLS|PEAP|EAP-FAST|TEAP|Type 99") "$($fast.eapTypeName)"
+Check "2w2 a profile with no pinned root: an empty list, not an error" (@(Get-TrustedRootHashes -Xml ([xml]$psk)).Count -eq 0) ""
+# The wired profile reader must name methods and read hashes the same way: it had its own table without TEAP or TTLS.
+$gwp2 = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-WiredProfiles' }, $true)
+$gwpText = if ($gwp2) { $gwp2.Extent.Text } else { "" }
+Check "2x the wired profile reader uses the same two helpers (no method table or hash loop of its own)" ($gwpText -match 'Get-EapMethodName -Type \$eapType' -and $gwpText -match 'Get-TrustedRootHashes -Xml \$xml' -and $gwpText -notmatch 'switch \(\$eapType\)' -and $gwpText -notmatch "local-name\(\)='TrustedRootCA'") ""
 
 # =====================================================================================================
 # 3. New-UnreadableWlanProfile - a listed profile whose settings could not be read (item 3)
@@ -423,27 +448,138 @@ $exp = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.
 foreach ($d in $exp) { . ([scriptblock]::Create($d.Extent.Text)) }
 Check "9a the decoder source, provider GUID and Export-StructuredCapture are in the agent" ($script:EtlDecoderSource.Length -gt 5000 -and $script:PktmonProviderGuid -eq '4d4f80d9-c8bd-4d73-bb5b-19c90402c5ac' -and $exp.Count -eq 1) ""
 $compiled = $false; $cErr = ""
-try { if (-not ("IIEtlDecoderV1" -as [type])) { Add-Type -TypeDefinition $script:EtlDecoderSource -Language CSharp -ErrorAction Stop }; $compiled = [bool]("IIEtlDecoderV1" -as [type]) } catch { $cErr = "$($_.Exception.Message)" }
+try { if (-not ("IIEtlDecoderV2" -as [type])) { Add-Type -TypeDefinition $script:EtlDecoderSource -Language CSharp -ErrorAction Stop }; $compiled = [bool]("IIEtlDecoderV2" -as [type]) } catch { $cErr = "$($_.Exception.Message)" }
 Check "9b the embedded decoder compiles (C# 5 - Windows PowerShell 5.1 compiles it with the .NET Framework compiler)" $compiled $cErr
+# The decoder's 802.1X test reads the link layer. A native 802.11 data frame - its frame control names type Data and
+# its header ends where the LLC/SNAP header starts - is decided by that LLC/SNAP header alone; any other frame by
+# EtherType 0x888E where an Ethernet header (also behind up to three VLAN tags) puts it. The same two bytes or an
+# LLC/SNAP signature elsewhere - in an IP address, a port number, an 802.11 address, the payload - are no 802.1X frame.
+# Any EAPOL version counts. (Synthetic frames: documentation addresses, RFC 7042 and RFC 5737, except where an address
+# has to hold 88 8E - those are made up.)
+$hx9 = { param([string]$h) [byte[]]@(for ($i = 0; $i -lt $h.Length; $i += 2) { [Convert]::ToByte($h.Substring($i, 2), 16) }) }
+$mac9 = '00005e005301' + '00005e005302'
+$a9 = '00005e005303' + '00005e005304' + '00005e005305'
+$wifi9 = '0802' + '4000' + $a9 + '0000'
+$eapol9 = 'aaaa03000000' + '888e' + '0203' + '005f'
+$cases9 = [ordered]@{
+    'ethernet'        = @($true,  ($mac9 + '888e' + '0101' + '0000'))
+    'ethernet-v4'     = @($true,  ($mac9 + '888e' + '0400' + '0004'))
+    'vlan'            = @($true,  ($mac9 + '8100' + '0064' + '888e' + '0300' + '0004'))
+    'qinq'            = @($true,  ($mac9 + '88a8' + '0010' + '8100' + '0064' + '888e' + '0200' + '0005'))
+    'three-tags'      = @($true,  ($mac9 + '88a8' + '0010' + '8100' + '0064' + '8100' + '0065' + '888e' + '0200' + '0005'))
+    'tpid-9200'       = @($true,  ($mac9 + '9200' + '0064' + '888e' + '0101' + '0000'))
+    'eth-payload-snap-eapol' = @($true, ($mac9 + '888e' + '0200' + '0010' + 'aaaa03000000888e0101' + '00000000'))
+    'eth-unicast-data-like' = @($true, ('08005e005301' + '00005e005302' + '888e' + '0100000e' + '0105000e0d40' + '16030300400000000000'))
+    'wifi-qos-order-no-htc' = @($true, ('8882' + '3c00' + $a9 + '0000' + '0500' + $eapol9))
+    'wifi-data'       = @($true,  ($wifi9 + 'aaaa03000000' + '888e' + '0200' + '0005'))
+    'wifi-other-oui'  = @($true,  ($wifi9 + 'aaaa030000f8' + '888e' + '0200' + '0005'))
+    'wifi-qos'        = @($true,  ('8802' + '3c00' + $a9 + '0000' + '0500' + $eapol9))
+    'wifi-4addr-qos-ht' = @($true, ('8883' + '0000' + $a9 + '0000' + '00005e005306' + '0000' + '00000000' + 'aaaa03000000' + '888e' + '0103' + '005f'))
+    'wifi-protected-ccmp'  = @($true, ('0842' + '3c00' + $a9 + '0000' + '0100002000000000' + $eapol9))
+    'wifi-protected-wep'   = @($true, ('0842' + '3c00' + $a9 + '0000' + '00000000' + $eapol9))
+    'wifi-protected-plain' = @($true, ('0842' + '3c00' + $a9 + '0000' + $eapol9))
+    'ip-address'      = @($false, ($mac9 + '0800' + '4500' + '0054' + '0000' + '4000' + '4001' + '0000' + 'c0000201' + '888e0101' + '0800f7ff00000000'))
+    'tcp-port'        = @($false, ($mac9 + '0800' + '4500' + '0028' + '0000' + '4000' + '4006' + '0000' + 'c0000201' + 'c6336401' + 'c350' + '888e' + '01010000' + '00000000' + '5010ffff00000000'))
+    'eth-payload-snap' = @($false, ($mac9 + '0800' + '4500' + '0030' + '0000' + '4000' + '4011' + '0000' + 'c0000201' + 'c6336401' + 'c350c3510018' + '0000' + 'aaaa03000000888e0101'))
+    'wifi-ipv4'       = @($false, ($wifi9 + 'aaaa03000000' + '0800' + '4500' + '0054' + '888e' + '0101'))
+    'wifi-ipv4-tx-888e' = @($false, ('0802' + '4000' + '00005e005303' + '0200888e5304' + '00005e005305' + '0000' + 'aaaa03000000' + '0800' + '4500' + '0054'))
+    'wifi-unprotected-at-8' = @($false, ($wifi9 + '0100002000000000' + $eapol9))
+    'wifi-misplaced'  = @($false, ($wifi9 + '0000' + $eapol9))
+    'mgmt-frame'      = @($false, ('4000' + '0000' + $a9 + '0000' + $eapol9))
+    'version-1'       = @($false, ('0902' + '4000' + $a9 + '0000' + $eapol9))
+    'eth-address'     = @($false, ('00005e888e01' + '00005e005302' + '0800' + '4500' + '0054' + '0000' + '4000' + '4001' + '0000' + 'c0000201' + 'c6336401'))
+    'wifi-address'    = @($false, ('0802' + '4000' + '00005e005303' + '00005e005304' + '00005e888e01' + '0000' + 'aaaa03000000' + '0800' + '4500'))
+    'short'           = @($false, ($mac9 + '88'))
+    'empty'           = @($false, '')
+}
+$got9 = [ordered]@{}
+foreach ($k in $cases9.Keys) { $got9[$k] = if ($compiled) { try { [IIEtlDecoderV2]::IsEapol([byte[]]@(& $hx9 $cases9[$k][1])) } catch { "threw" } } else { $null } }
+$bad9 = @($cases9.Keys | Where-Object { $got9[$_] -ne $cases9[$_][0] })
+Check "9b2 the decoder counts a packet as 802.1X only by its link layer: an 802.11 data frame by its own LLC/SNAP header, any other frame by EtherType 0x888E after an Ethernet header or up to three VLAN tags" ($compiled -and $bad9.Count -eq 0 -and -not [IIEtlDecoderV2]::IsEapol($null)) "wrong: $($bad9 -join ', ')"
+# Where an 802.11 data frame's LLC/SNAP header sits: after the header its frame control defines - QoS, a fourth address
+# and an HT control field each lengthen it -, for a protected frame only also after an 8- or 4-byte security header,
+# and for QoS data with the Order bit also where the header ends without the HT control field. The report finds it by
+# the same rule.
+$snapCases9 = [ordered]@{
+    'data'          = @(24, ('0802' + '4000' + $a9 + '0000' + $eapol9))
+    'qos'           = @(26, ('8802' + '3c00' + $a9 + '0000' + '0500' + $eapol9))
+    '4addr'         = @(30, ('0803' + '0000' + $a9 + '0000' + '00005e005306' + $eapol9))
+    '4addr-qos'     = @(32, ('8803' + '0000' + $a9 + '0000' + '00005e005306' + '0000' + $eapol9))
+    'qos-ht'        = @(30, ('8882' + '3c00' + $a9 + '0000' + '0500' + '00000000' + $eapol9))
+    'qos-order-no-ht' = @(26, ('8882' + '3c00' + $a9 + '0000' + '0500' + $eapol9))
+    'qos-order-no-ht-protected-8' = @(34, ('88c2' + '3c00' + $a9 + '0000' + '0500' + '0100002000000000' + $eapol9))
+    '4addr-qos-ht'  = @(36, ('8883' + '0000' + $a9 + '0000' + '00005e005306' + '0000' + '00000000' + $eapol9))
+    'order-no-qos'  = @(24, ('0882' + '3c00' + $a9 + '0000' + $eapol9))
+    'order-no-qos-bytes-at-20' = @(-1, ('0882' + '3c00' + '00005e005303' + '00005e005304' + '00005e00aaaa' + '0300' + '0000888e0203005f' + '00000000'))
+    'protected-8'   = @(32, ('0842' + '3c00' + $a9 + '0000' + '0100002000000000' + $eapol9))
+    'protected-4'   = @(28, ('0842' + '3c00' + $a9 + '0000' + '00000000' + $eapol9))
+    'protected-0'   = @(24, ('0842' + '3c00' + $a9 + '0000' + $eapol9))
+    'unprotected-8' = @(-1, ('0802' + '3c00' + $a9 + '0000' + '0100002000000000' + $eapol9))
+    'management'    = @(-1, ('4000' + '0000' + $a9 + '0000' + $eapol9))
+    'control'       = @(-1, ('c400' + '0000' + $a9 + '0000' + $eapol9))
+    'version-1'     = @(-1, ('0902' + '4000' + $a9 + '0000' + $eapol9))
+    'too-short'     = @(-1, ('0802' + '4000' + '00005e005303'))
+    'truncated-snap' = @(-1, ('0802' + '4000' + $a9 + '0000' + 'aaaa03'))
+    'llc-not-ui'    = @(-1, ('0802' + '4000' + $a9 + '0000' + 'aaaa00000000888e0203005f'))
+    'ethernet'      = @(-1, ($mac9 + '888e' + '0101' + '0000' + '00000000000000000000'))
+    'eth-data-like-dst' = @(-1, ('08005e005301' + '00005e005302' + '888e' + '0100000e' + '0105000e0d40' + '16030300400000000000'))
+}
+$gotSnap9 = [ordered]@{}
+foreach ($k in $snapCases9.Keys) { $gotSnap9[$k] = if ($compiled) { try { [IIEtlDecoderV2]::Ieee80211SnapPos([byte[]]@(& $hx9 $snapCases9[$k][1])) } catch { "threw" } } else { $null } }
+$badSnap9 = @($snapCases9.Keys | Where-Object { "$($gotSnap9[$_])" -ne "$($snapCases9[$_][0])" })
+Check "9b3 ...and it finds an 802.11 data frame's LLC/SNAP header only where the frame's own header ends (QoS, a fourth address, HT control; a security header only when protected)" ($compiled -and $badSnap9.Count -eq 0 -and [IIEtlDecoderV2]::Ieee80211SnapPos($null) -eq -1) "wrong: $(@($badSnap9 | ForEach-Object { "$_=$($gotSnap9[$_])" }) -join ', ')"
+# A packet pktmon calls Ethernet (PacketType 1) or Wi-Fi (2) is judged by that medium's rule alone, so the frames
+# whose bytes could be read either way are settled: an Ethernet frame whose first byte reads as an 802.11 data frame
+# control (a unicast destination such as 08:00:5E:...) and whose bytes 24-31 hold an LLC/SNAP header naming 0x888E is
+# no 802.1X frame on Ethernet, an Ethernet 802.1X frame whose payload reads as an LLC/SNAP header naming IPv4 is one,
+# and a Wi-Fi frame without an LLC/SNAP header where its header ends (an A-MSDU) is none, whatever offset 12 holds. A
+# packet pktmon calls IP (3) or HTTP (4) has no link layer, so it is no 802.1X frame - not even a raw IPv4 packet whose
+# source address puts 88 8E at offset 12. A packet of any other type (Unknown, 0, or none: -1) is judged by both rules.
+$rawip9 = '4500' + '0054' + '0000' + '4000' + '4001' + '0000' + '888e0001' + 'c0000201' + '0800f7ff00000000'
+$fa9 = '08005e005301' + '00005e005302' + '0800' + '4500' + '0054' + '0000' + '4000' + '4001' + 'aaaa' + '03000000' + '888e0001' + '0800f7ff00000000'
+$fr9 = '08005e005301' + '00005e005302' + '888e' + '0100000e' + '0107000e01' + '00aaaa0300000008' + '00'
+$amsdu9 = '8802' + '3c00' + '00005e005303' + '0200888e5304' + '00005e005305' + '0000' + '8000' + '00005e005303' + '00005e005306' + '0010' + $eapol9
+$typed9 = @(
+    @('eth-ip-snap-like, unknown', -1, $fa9, $true), @('eth-ip-snap-like, Ethernet', 1, $fa9, $false),
+    @('eth-eapol-snap-like, unknown', -1, $fr9, $false), @('eth-eapol-snap-like, Ethernet', 1, $fr9, $true),
+    @('wifi-amsdu, unknown', -1, $amsdu9, $true), @('wifi-amsdu, Wi-Fi', 2, $amsdu9, $false),
+    @('eth-unicast-data-like, Ethernet', 1, $cases9['eth-unicast-data-like'][1], $true), @('eth-unicast-data-like, Wi-Fi', 2, $cases9['eth-unicast-data-like'][1], $false),
+    @('ethernet, Ethernet', 1, $cases9['ethernet'][1], $true), @('vlan, Ethernet', 1, $cases9['vlan'][1], $true), @('ethernet, type 7', 7, $cases9['ethernet'][1], $true),
+    @('wifi-data, Wi-Fi', 2, $cases9['wifi-data'][1], $true), @('wifi-data, Ethernet', 1, $cases9['wifi-data'][1], $false),
+    @('wifi-protected-ccmp, Wi-Fi', 2, $cases9['wifi-protected-ccmp'][1], $true), @('wifi-qos-order-no-htc, Wi-Fi', 2, $cases9['wifi-qos-order-no-htc'][1], $true),
+    @('wifi-ipv4, Wi-Fi', 2, $cases9['wifi-ipv4'][1], $false), @('wifi-data, type 7', 7, $cases9['wifi-data'][1], $true),
+    @('raw-ipv4, unknown', -1, $rawip9, $true), @('raw-ipv4, IP', 3, $rawip9, $false), @('wifi-data, IP', 3, $cases9['wifi-data'][1], $false),
+    @('ethernet, HTTP', 4, $cases9['ethernet'][1], $false), @('wifi-data, Unknown', 0, $cases9['wifi-data'][1], $true), @('ethernet, Unknown', 0, $cases9['ethernet'][1], $true)
+)
+$badTyped9 = @($typed9 | Where-Object { $got = if ($compiled) { try { [IIEtlDecoderV2]::IsEapol([byte[]]@(& $hx9 $_[2]), [long]$_[1]) } catch { "threw" } } else { $null }; "$got" -ne "$($_[3])" } | ForEach-Object { $_[0] })
+Check "9b4 ...a packet pktmon calls Ethernet or Wi-Fi is judged by that medium's rule alone, so a frame whose bytes read either way is settled by its type; one it calls IP or HTTP is none; a packet of another type is judged by both rules" ($compiled -and $badTyped9.Count -eq 0 -and -not [IIEtlDecoderV2]::IsEapol($null, 2) -and [IIEtlDecoderV2]::PacketTypeEthernet -eq 1 -and [IIEtlDecoderV2]::PacketTypeWifi -eq 2 -and [IIEtlDecoderV2]::PacketTypeIp -eq 3 -and [IIEtlDecoderV2]::PacketTypeHttp -eq 4) "wrong: $($badTyped9 -join ', ')"
+$uint9 = @(@('02', 2), @('0100', 1), @('0002', 512), @('01000000', 1), @('ffffffff', 4294967295), @('', -1), @('0100000000', -1))
+$badUint9 = @($uint9 | Where-Object { -not $compiled -or [IIEtlDecoderV2]::UIntLE([byte[]]@(& $hx9 $_[0])) -ne $_[1] } | ForEach-Object { "'$($_[0])'" })
+Check "9b5 ...and it reads the PacketType field as an unsigned little-endian number of up to 4 bytes (anything else: -1)" ($compiled -and $badUint9.Count -eq 0 -and [IIEtlDecoderV2]::UIntLE($null) -eq -1) "wrong: $($badUint9 -join ', ')"
+# No capture of an 802.1X frame is at hand here as an .etl, so the decoder's own use of the field is checked in its
+# source: it finds PacketType by name in the event's schema, reads it for every packet, counts a packet without a
+# known type and hands the type to IsEapol.
+Check "9b6 ...the decoder finds PacketType by name, reads it for every packet, counts the ones without a known type and judges each packet by it" ($script:EtlDecoderSource -match 'if \(!p\.Skip && p\.Name == "PacketType"\) sc\.PacketTypeIndex = i;' -and $script:EtlDecoderSource -match 'long ptype = sc\.PacketTypeIndex >= 0 \? UIntLE\(ReadBytes\(rec, sc\.Props\[sc\.PacketTypeIndex\]\)\) : -1;' -and $script:EtlDecoderSource -match 'if \(ptype < PacketTypeEthernet \|\| ptype > PacketTypeHttp\) _untyped\+\+;' -and $script:EtlDecoderSource -match '!IsEapol\(payload, ptype\)' -and $script:EtlDecoderSource -match '"untypedPackets\\":"\)\.Append\(_untyped\)' -and $script:EtlDecoderSource -match '_lastUntyped = _untyped;') ""
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ii-decode-test-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     $out = Join-Path $tmp "pktmon.json"
     $r1 = Export-StructuredCapture -Etl (Join-Path $tmp "missing.etl") -OutFile $out
-    $j1 = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+    $j1 = if (Test-Path -LiteralPath $out) { [IO.File]::ReadAllText($out) | ConvertFrom-Json } else { $null }
     Check "9c a missing capture file: no exception, an error JSON that says why" (-not $r1.ok -and $j1.status -eq "error" -and $j1.schema -eq "identity-inspector.pktmon/1" -and "$($j1.error)" -match "not found") "$($j1.error)"
     $junk = Join-Path $tmp "junk.etl"
     [IO.File]::WriteAllBytes($junk, [byte[]](0..4095 | ForEach-Object { $_ % 251 }))
     $r2 = Export-StructuredCapture -Etl $junk -OutFile $out
-    $j2 = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+    $j2 = if (Test-Path -LiteralPath $out) { [IO.File]::ReadAllText($out) | ConvertFrom-Json } else { $null }
     Check "9d a corrupt capture file: no crash, an error JSON naming OpenTrace's error" (-not $r2.ok -and $j2.status -eq "error" -and "$($j2.error)" -match "OpenTrace failed") "$($j2.error)"
 } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
-# Wiring: decoded right after the text export; uploaded BEFORE the capture (whose upload starts the analysis);
-# packaged in both ZIPs; re-sent by -UploadCapture.
+# Wiring: decoded right BEFORE the text export (v5.59: its count of packets that are not 802.1X decides whether the
+# text export is made at all); uploaded BEFORE the capture (whose upload starts the analysis); packaged in both
+# ZIPs; re-sent by -UploadCapture.
 $agentText = [IO.File]::ReadAllText($AgentPath)
 $iDecode = $agentText.IndexOf('Export-StructuredCapture -Etl $EtlFile'); $iExport = $agentText.IndexOf('& $pktmon etl2txt $EtlFile -o $TxtFile --hex')
 $iUpJson = $agentText.IndexOf('-FilePath $PktmonJsonFile -FileType "pktmon"'); $iUpCap = $agentText.IndexOf('-FilePath $TxtFile -FileType "capture"')
-Check "9f agent wiring: decode after the text export, structured upload before the capture upload, in all three ZIPs (email, -Local, USB stick), in -UploadCapture" ($iExport -gt 0 -and $iDecode -gt $iExport -and $iUpJson -gt 0 -and $iUpJson -lt $iUpCap -and ([regex]::Matches($agentText, '\$EventsFile, \$PktmonJsonFile\)')).Count -eq 3 -and $agentText.Contains('Invoke-UploadFile -FilePath $ucPj -FileType "pktmon" @up')) "decode $iDecode export $iExport upJson $iUpJson upCap $iUpCap"
+Check "9f agent wiring: decode before the text export, structured upload before the capture upload, in all three ZIPs (email, -Local, USB stick), in -UploadCapture" ($iDecode -gt 0 -and $iExport -gt $iDecode -and $iUpJson -gt 0 -and $iUpJson -lt $iUpCap -and ([regex]::Matches($agentText, '\$EventsFile, \$PktmonJsonFile\)')).Count -eq 3 -and $agentText.Contains('Invoke-UploadFile -FilePath $ucPj -FileType "pktmon" @up')) "decode $iDecode export $iExport upJson $iUpJson upCap $iUpCap"
 
 # =====================================================================================================
 # 10. A failed upload: the operator is told to send the SAVED files later with -UploadCapture -
@@ -969,12 +1105,12 @@ try {
 } finally { Remove-Item -Recurse -Force $t13 -ErrorAction SilentlyContinue }
 $n13 = [regex]::Match($agentText, '(?s)\$script:PrivacyNotice = @"(.*?)"@').Groups[1].Value
 Check "13b the notice names the OCSP check, says the local files are deleted after a successful upload, and names no vendor lookup" (
-    $n13.Contains("OCSP responder") -and $n13.Contains("deleted after a") -and -not $n13.Contains("macvendors") -and -not $agentText.Contains("api.macvendors.com")) ""
+    $n13.Contains("OCSP responder") -and $n13.Contains("after a successful upload") -and -not $n13.Contains("macvendors") -and -not $agentText.Contains("api.macvendors.com")) ""
 $iUpOk = $agentText.IndexOf('Write-OK "Capture uploaded."'); $iFail13 = $agentText.IndexOf('if (-not $uploadOk) {'); $iRm = $agentText.IndexOf('$rm = Remove-CaptureFiles -Paths $script:UploadedFiles')
 $iDone = $agentText.IndexOf('Write-OK "Done. Tell your support engineer'); $iRm2 = $agentText.IndexOf('$rm = Remove-CaptureFiles -Paths $res.files'); $iExit0 = $agentText.IndexOf('        exit 0', $iRm2)
-Check "13c wiring: the copies go only in the success branch, after the capture upload and before Done; -UploadCapture deletes what it sent before it exits; every uploaded file is tracked" (
+Check "13c wiring: the copies go only in the success branch, after the capture upload and before Done; -UploadCapture deletes what it sent before it exits; every uploaded file is tracked (the trace with an exported capture's text)" (
     $iUpOk -gt 0 -and $iFail13 -gt $iUpOk -and $iRm -gt $iFail13 -and $iRm -lt $iDone -and $iRm2 -gt 0 -and $iRm2 -lt $iExit0 -and $iRm2 -lt $iUpOk -and
-    ([regex]::Matches($agentText, '\$script:UploadedFiles \+= ')).Count -eq 4) "$iUpOk $iFail13 $iRm $iDone $iRm2 $iExit0"
+    ([regex]::Matches($agentText, '\$script:UploadedFiles \+= ')).Count -eq 5) "$iUpOk $iFail13 $iRm $iDone $iRm2 $iExit0"
 
 # 14. The Wi-Fi profile export never asks for the password in clear (v5.29): nothing here reads key material.
 Check "14a netsh wlan export profile runs without key=clear, and the agent never asks for a key in clear anywhere" (
@@ -1042,7 +1178,8 @@ $a3 = Measure-WlanAttempt -Events @((New-WlanEv17 8000 1), (New-WlanEv17 12011 4
 $a4 = Measure-WlanAttempt -Events @()
 $a5 = Measure-WlanAttempt -Events @((New-WlanEv17 12012 2))
 $a6 = Measure-WlanAttempt -Events @((New-WlanEv17 8002 5), (New-WlanEv17 12011 2))
-# WrongTrustedRoot's failure has no 12013: 12011 -> RasTls 101 -> 8002 (0x38001), so 8002 alone must end an attempt.
+# A login the device ends because it cannot validate the RADIUS server's certificate can log no 12013:
+# 12011 -> RasTls 101 -> 8002 (0x38001), so 8002 alone must end an attempt.
 $a7 = Measure-WlanAttempt -Events @((New-WlanEv17 8000 0), (New-WlanEv17 12011 3), (New-WlanEv17 8002 4))
 Check "17a an attempt that started and failed has ended (also by 8002 alone); a failure from before it does not count; a success ends it; order by time" (
     $a1.started -and $a1.ended -and -not $a1.succeeded -and -not $a2.started -and -not $a2.ended -and $a3.succeeded -and $a3.ended -and
@@ -1139,14 +1276,84 @@ Check "17j an event that names its profile counts by that name only - the PSK pr
     @($a17j.seenSsids).Count -eq 0 -and @($a17j.seenProfiles).Count -eq 0 -and -not $a17j.succeeded -and $a17j.other -eq "Guest" -and
     (@($a17j2.seenSsids) -join "|") -eq "Guest" -and @($a17j2.seenProfiles).Count -eq 0) (
     "$($a17j | ConvertTo-Json -Compress) / $($a17j2 | ConvertTo-Json -Compress)")
+# How often Windows tried (v5.58): the target's 802.1X logins (12011) and connections (8000) are counted; another network's
+# attempt is not - a hotspot's connection, or a login on another network (12011 names the SSID only). The second login ends
+# without a 12013 (12011, then 8002 "cancelled"), as a login does that Windows gives up while it waits for the user.
+$a17k = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 12011 2 "Corp-Net"), (New-Att17 12013 3 "Corp-Net"), (New-Att17 8002 3.1 "Corp-Net"),
+    (New-Att17 8000 5 "Corp-Net"), (New-Att17 12011 6 "Corp-Net"), (New-Att17 8002 7.1 "Corp-Net"),
+    (New-Att17 8000 8 "PhoneHotspot" $ifB17), (New-Att17 8002 9 "PhoneHotspot" $ifB17), (New-Att17 12011 9.5 "HOME-PEAP" $ifB17), (New-Att17 12013 9.7 "HOME-PEAP" $ifB17)) -Ssids $tg17
+$a17k2 = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 8002 2 "Corp-Net")) -Ssids $tg17
+# An attempt open by its 8000 alone is still associating; its 802.1X login begins with 12011 - also for a retry after a failure.
+$a17k3 = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net")) -Ssids $tg17
+$a17k4 = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 12011 2 "Corp-Net")) -Ssids $tg17
+$a17k5 = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 12011 2 "Corp-Net"), (New-Att17 12013 3 "Corp-Net"), (New-Att17 8002 3.1 "Corp-Net"), (New-Att17 8000 5 "Corp-Net")) -Ssids $tg17
+$a17k6 = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net" $ifA17), (New-Att17 12011 2 "Corp-Net" $ifA17), (New-Att17 8000 3 "Corp-Net" $ifB17)) -Ssids $tg17
+# An event whose EventData was not read names no network: it may have been a target's.
+$a17k7 = Measure-WlanAttempt -Events @((New-Att17 8000 1 ""), (New-Att17 8002 2 "")) -Ssids $tg17
+Check "17k how often Windows tried: two target logins and two target connections counted (a login ended by 8002 alone too), another network's attempts not; a connection that failed before 802.1X is a connection, no login" (
+    $a17k.logins -eq 2 -and $a17k.connections -eq 2 -and $a17k.ended -and -not $a17k.succeeded -and $a17k.unnamed -eq 0 -and
+    $a17k2.logins -eq 0 -and $a17k2.connections -eq 1 -and $a17k2.ended -and -not $a17k2.eap) "$($a17k | ConvertTo-Json -Compress)"
+Check "17k2 an open attempt's 802.1X login has begun only after its 12011 (a retry still associating has not, one adapter's running login counts); events that name no network are counted as such, not as a target's" (
+    $a17k3.open -and -not $a17k3.openLogin -and $a17k4.open -and $a17k4.openLogin -and $a17k5.open -and -not $a17k5.openLogin -and $a17k5.eap -and
+    $a17k6.open -and $a17k6.openLogin -and -not $a17k7.started -and $a17k7.unnamed -eq 2) (
+    "$($a17k3 | ConvertTo-Json -Compress) / $($a17k5 | ConvertTo-Json -Compress) / $($a17k7 | ConvertTo-Json -Compress)")
+# The line after the first wait when the device was on a target network before the WLAN service restart (v5.58): what
+# Windows logged since the restart - "it is re-authenticating" only while a login runs. A login that had already failed when
+# the wait read the log was shown as re-authenticating; after an EAP failure Windows blocks the network for minutes.
+$a17lN = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 12011 2 "Corp-Net"), (New-Att17 12013 3 "Corp-Net"), (New-Att17 12011 4 "Corp-Net"), (New-Att17 12013 5 "Corp-Net"), (New-Att17 8002 6 "Corp-Net")) -Ssids $tg17
+$a17lC = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 8002 2 "Corp-Net"), (New-Att17 8000 4 "Corp-Net"), (New-Att17 8002 5 "Corp-Net")) -Ssids $tg17
+$a17lO = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Guest-Net"), (New-Att17 8001 2 "Guest-Net")) -Ssids $tg17
+$a17lFO = Measure-WlanAttempt -Events @((New-Att17 8000 1 "Corp-Net"), (New-Att17 12011 2 "Corp-Net"), (New-Att17 12013 3 "Corp-Net"), (New-Att17 8002 3.1 "Corp-Net"), (New-Att17 8000 5 "Guest-Net"), (New-Att17 8001 6 "Guest-Net")) -Ssids $tg17
+$l17 = @{
+    failed     = Get-WasOnTargetLine -Attempt $a17k -LastReadOk $true -Ssid "Corp-Net" -Readable $true -Seconds 20
+    retried    = Get-WasOnTargetLine -Attempt $a17lN -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    no8021x    = Get-WasOnTargetLine -Attempt $a17k2 -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    twoConn    = Get-WasOnTargetLine -Attempt $a17lC -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    nothing    = Get-WasOnTargetLine -Attempt (Measure-WlanAttempt -Events @() -Ssids $tg17) -LastReadOk $true -Ssid "Corp-Net" -Readable $true -Seconds 21
+    otherOnly  = Get-WasOnTargetLine -Attempt $a17lO -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    failOther  = Get-WasOnTargetLine -Attempt $a17lFO -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    unnamed    = Get-WasOnTargetLine -Attempt $a17k7 -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    connecting = Get-WasOnTargetLine -Attempt $a17k3 -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    retrying   = Get-WasOnTargetLine -Attempt $a17k5 -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    running    = Get-WasOnTargetLine -Attempt $a17k4 -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    late       = Get-WasOnTargetLine -Attempt (Measure-WlanAttempt -Events @((New-Att17 12011 1 "Corp-Net"), (New-Att17 12012 2 "Corp-Net")) -Ssids $tg17) -LastReadOk $true -Ssid "Corp-Net" -Readable $true
+    staleOk    = Get-WasOnTargetLine -Attempt (Measure-WlanAttempt -Events @((New-Att17 12011 1 "Corp-Net"), (New-Att17 12012 2 "Corp-Net")) -Ssids $tg17) -LastReadOk $false -Ssid "Corp-Net" -Readable $true
+    staleFail  = Get-WasOnTargetLine -Attempt $a17k -LastReadOk $false -Ssid "Corp-Net" -Readable $true
+    staleOpen  = Get-WasOnTargetLine -Attempt $a17r -LastReadOk $false -Ssid "Corp-Net" -Readable $true
+    unread     = Get-WasOnTargetLine -Attempt $null -LastReadOk $false -Ssid "Corp-Net" -Readable $true
+    otherFail  = Get-WasOnTargetLine -Attempt $a17k -LastReadOk $true -Ssid "Branch-Net" -Readable $false
+    otherOpen  = Get-WasOnTargetLine -Attempt $a17r -LastReadOk $true -Ssid "Branch-Net" -Readable $false
+}
+Check "17l the line says what Windows logged: failed logins and connections counted, another network, events that name no network, an unreadable log - 're-authenticating' only while an 802.1X login runs, and never from an older read" (
+    -not $l17.failed.Ok -and $l17.failed.Text -eq "Wi-Fi was on target 'Corp-Net' before the restart. Windows started the 802.1X login 2 times since the restart and none succeeded - the attempts are in the capture, and the report says why." -and
+    $l17.retried.Text -match "Windows started the 802\.1X login 2 times since the restart and none succeeded" -and
+    -not $l17.no8021x.Ok -and $l17.no8021x.Text -match "Windows tried to connect 1 time since the restart but never reached the 802\.1X login" -and
+    $l17.twoConn.Text -match "Windows tried to connect 2 times since the restart but never reached the 802\.1X login" -and
+    -not $l17.nothing.Ok -and $l17.nothing.Text -match "logged no new connection attempt to it in the 21 s since the restart" -and
+    -not $l17.otherOnly.Ok -and $l17.otherOnly.Text -match "Windows connected to 'Guest-Net' since the restart instead, and logged no attempt to connect to it\.$" -and
+    $l17.failOther.Text -match "none succeeded - the attempt is in the capture, and the report says why\. Windows also connected to 'Guest-Net' since the restart\.$" -and
+    -not $l17.unnamed.Ok -and $l17.unnamed.Text -match "Windows logged 2 events since the restart that name no network, so what happened on it cannot be told" -and
+    -not $l17.connecting.Ok -and $l17.connecting.Text -match "Windows is still connecting - its 802\.1X login had not begun when the wait ended" -and
+    -not $l17.retrying.Ok -and $l17.retrying.Text -match "Windows started the 802\.1X login 1 time since the restart and none succeeded, and a new connection attempt is still associating" -and
+    $l17.running.Ok -and $l17.running.Text -match "it is re-authenticating; the handshake is being captured" -and
+    $l17.late.Ok -and $l17.late.Text -match "Windows logged a successful 802\.1X login since the restart - the handshake is in the capture" -and
+    -not $l17.staleOk.Ok -and $l17.staleOk.Text -match "could not be read" -and $l17.staleOk.Text -notmatch "successful" -and
+    -not $l17.staleFail.Ok -and $l17.staleFail.Text -match "could not be read" -and $l17.staleFail.Text -notmatch "none succeeded" -and
+    -not $l17.staleOpen.Ok -and $l17.staleOpen.Text -match "could not be read at the end of the wait; at its last read an 802\.1X login was in progress" -and
+    -not $l17.unread.Ok -and $l17.unread.Text -match "could not be read to say whether it reconnected" -and
+    -not $l17.otherFail.Ok -and $l17.otherFail.Text -match "^Wi-Fi was on 'Branch-Net', the network of a profile the agent could not read, before the restart - no adapter restart\. Windows started the 802\.1X login 2 times" -and
+    $l17.otherFail.Text -notmatch "EAP-TLS" -and $l17.otherOpen.Ok -and $l17.otherOpen.Text -eq "Wi-Fi was on 'Branch-Net', the network of a profile the agent could not read, before the restart - no adapter restart." -and
+    @($l17.Keys | Where-Object { $_ -notin @("running", "otherOpen") -and $l17[$_].Text -match "re-authenticating" }).Count -eq 0 -and
+    @($l17.Keys | Where-Object { $l17[$_].Text -match " there " }).Count -eq 0) (
+    "$($l17.failed.Text) | $($l17.staleOpen.Text) | $($l17.otherOnly.Text)")
 Check "17d wiring: the three waits are 20 / 25 / 15 s (45 / 45 / 35 while a target login runs) by the clock, from their own start; the old counted loops and retry-on-empty check are gone" (
     $agentText.Contains('$pollStart = Get-Date; $pollEnd = $pollStart.AddSeconds(20); $pollHard = $pollStart.AddSeconds(45)') -and
     $agentText.Contains('$pollEnd = $bounceAt.AddSeconds(25); $pollHard = $bounceAt.AddSeconds(45)') -and
     $agentText.Contains('$pollEnd = $netshAt.AddSeconds(15); $pollHard = $netshAt.AddSeconds(35)') -and
     ([regex]::Matches($agentText, 'while \(\(Get-Date\) -lt \$pollEnd -or \(\$att -and \$att\.open -and \(Get-Date\) -lt \$pollHard\)\)')).Count -eq 3 -and
     -not $agentText.Contains('Test-RecentWlanAuth') -and -not $agentText.Contains('for ($w = 0; $w -lt 20; $w++)') -and -not $agentText.Contains('for ($w = 0; $w -lt 25; $w++)')) ""
-Check "17f wiring: the waits read the targets' events by SSID and by profile name (readable EAP-TLS profiles and unreadable ones) - the behaviour itself is section 21's" (
-    ([regex]::Matches($agentText, 'Get-WlanAttemptSince -Since \$(firstSince|bounceAt|netshAt) -Ssids \$profSsids -Profiles \$tgtProfs\r?\n')).Count -eq 3 -and
+Check "17f wiring: the waits (and the read right before the 'was on target' line) read the targets' events by SSID and by profile name (readable EAP-TLS profiles and unreadable ones) - the behaviour itself is section 21's" (
+    ([regex]::Matches($agentText, 'Get-WlanAttemptSince -Since \$(firstSince|bounceAt|netshAt) -Ssids \$profSsids -Profiles \$tgtProfs\r?\n')).Count -eq 4 -and
     $agentText.Contains('$firstSince = if ($script:WlanRestartAt -is [datetime]) { $script:WlanRestartAt } else { $script:TriggerFiredAt }') -and
     $agentText.Contains('$script:WlanRestartAt = (Get-Date).AddSeconds(-1)') -and
     $agentText.Contains('$profSsids = @(@($tgt.Ssids) + @($tgt.Unreadable))') -and $agentText.Contains('$tgtProfs  = @(@($tgt.Profiles) + @($tgt.Unreadable))') -and
@@ -1188,6 +1395,15 @@ Check "18d wiring: both profile readers record the setting, and the Capture Plan
     ([regex]::Matches($agentText, 'disableUserPromptForServerValidation = \$noPrompt')).Count -eq 2 -and
     $agentText.Contains('$wlName = Get-WifiPlanName -Reported $wlNow -Profiles $script:PreflightData.checks.wirelessProfiles') -and
     -not $agentText.Contains('Write-OK  "On Wi-Fi ''$wlNow''')) ""
+# The Capture Plan's wired line: a wired EAP-TLS profile counts only with 802.1X on - an interface with 802.1X off keeps
+# its EAP settings in its profile but runs no 802.1X login. The pre-flight list arrives nested ([[...]]).
+$wired18 = @(, @(@{ interfaceName = "Ethernet"; eapType = 13; oneXEnabled = $false }, @{ interfaceName = "Ethernet 2"; eapType = 25; oneXEnabled = $true }))
+Check "18e the Capture Plan counts a wired EAP-TLS profile only with 802.1X on - not one with it off, not another method, not the dot3svc placeholder; nested or not" (
+    -not (Test-PlanWiredEapTls -Profiles $wired18) -and
+    (Test-PlanWiredEapTls -Profiles @(, @(@{ interfaceName = "Ethernet"; eapType = 13; oneXEnabled = $false }, @{ interfaceName = "Ethernet 2"; eapType = 13; oneXEnabled = $true }))) -and
+    (Test-PlanWiredEapTls -Profiles @(@{ interfaceName = "Ethernet"; eapType = 13; oneXEnabled = $true })) -and
+    -not (Test-PlanWiredEapTls -Profiles @(, @(@{ interfaceName = "N/A"; status = "SKIP" }))) -and -not (Test-PlanWiredEapTls -Profiles $null) -and
+    $agentText.Contains('$hasWiredEapTls = Test-PlanWiredEapTls -Profiles $script:PreflightData.checks.wiredProfiles')) ""
 
 # =====================================================================================================
 # 19. The trigger's targets (v5.48): the EAP-TLS profiles one by one. The pre-flight list is nested
@@ -1389,6 +1605,748 @@ $watchCode = $LASTEXITCODE
 Check "22 the watch loop's own behaviour, scenario by scenario (Test-AgentWatch.ps1, this edition)" (
     $watchCode -eq 0 -and @($watchOut | Where-Object { $_ -like "ALL AGENT WATCH TESTS PASS*" }).Count -eq 1) (
     "exit $watchCode; " + (@($watchOut | Where-Object { $_ -like "FAIL*" -or $_ -like "*ERROR*" -or $_ -like "*Exception*" } | Select-Object -First 4) -join " | ") + " || last: " + (@($watchOut | Select-Object -Last 2) -join " | "))
+
+# =====================================================================================================
+# 23. The data notice names what the agent collects (v5.59), the capture holds 802.1X frames only, and a run that
+#     stops leaves the device as it was. 23a-23b hold the notice to the event logs the agent reads and to the
+#     fields of the pre-flight record; 23c and 23g run the agent's filter block and its decode-and-export block on
+#     fakes; 23d-23f and 23h run the clean-up (the capture try's finally, the log restores, the restore script,
+#     Stop-AgentRun) on stand-ins; 23i checks the wiring they cannot see.
+# =====================================================================================================
+$n23 = ([regex]::Match($agentText, '(?s)\$script:PrivacyNotice = @"(.*?)"@').Groups[1].Value) -replace '\s+', ' '
+# The Microsoft-Windows-<name>/<channel> logs, and the classic logs the agent reads by provider (its log table maps
+# "Schannel" to the System log).
+$logs23 = @(@([regex]::Matches($agentText, 'Microsoft-Windows-([A-Za-z0-9-]+)/(Operational|Analytic|Admin|Debug)') | ForEach-Object { $_.Groups[1].Value }) +
+            @([regex]::Matches($agentText, '"([A-Za-z0-9-]+)"\s*=\s*"(System|Application|Security)"') | ForEach-Object { $_.Groups[1].Value }) | Sort-Object -Unique)
+$miss23 = @($logs23 | Where-Object { -not $n23.Contains($_) })
+Check "23a the notice names every event log the agent reads ($($logs23 -join ', '))" ($logs23.Count -ge 6 -and $miss23.Count -eq 0) "not named: $($miss23 -join ', ')"
+
+# Every field of the pre-flight record is named in the notice or listed below as the agent's own run data: the
+# fields of the record and of its checks, everything the run adds to it later, and each field of a network-adapter
+# record (they carry the device's network addresses). Certificate and profile records are named as a whole
+# ("certificates", "saved Wi-Fi networks"), so their own fields are not listed one by one.
+$pf23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] -and
+    @($n.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text }) -contains 'currentUser' }, $true))
+$pfKeys23 = @(); $chKeys23 = @()
+if ($pf23.Count -eq 1) {
+    foreach ($kv in $pf23[0].KeyValuePairs) {
+        $pfKeys23 += $kv.Item1.Extent.Text
+        if ($kv.Item1.Extent.Text -eq 'checks') {
+            $ch = $kv.Item2.Find({ param($m) $m -is [System.Management.Automation.Language.HashtableAst] }, $true)
+            if ($ch) { $chKeys23 = @($ch.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text }) }
+        }
+    }
+}
+$later23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -match '^\$script:PreflightData\.\w+$' }, $true) |
+    ForEach-Object { $_.Left.Extent.Text -replace '^\$script:PreflightData\.', '' } | Sort-Object -Unique)
+$naFn23 = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-NetworkAdapters' }, $true)
+$naKeys23 = @()
+if ($naFn23) {
+    $naHt23 = @($naFn23.Body.FindAll({ param($m) $m -is [System.Management.Automation.Language.HashtableAst] }, $true))
+    if ($naHt23.Count -eq 1) { $naKeys23 = @($naHt23[0].KeyValuePairs | ForEach-Object { 'adapter.' + $_.Item1.Extent.Text }) }
+}
+$named23 = @{
+    hostname = "computer name"; os = "Windows version"; osBuild = "Windows version"; osDisplayVersion = "Windows version"
+    domainJoined = "domain membership"; currentUser = "Windows account that runs the agent"
+    clientCertificates = "this device's certificates"; trustedRootCAs = "trusted root certificates"
+    wirelessProfiles = "all saved Wi-Fi networks"; wiredProfiles = "wired 802.1X profiles"; wirelessConnection = "networks this device connected to"
+    networkAdapters = "network adapters"; tpm = "TPM's manufacturer and firmware version"; wifiTriggerResult = "networks this device connected to"
+    pktmonInUse = "is using pktmon"
+    'adapter.macAddress' = "MAC and IP addresses"; 'adapter.ipAddresses' = "MAC and IP addresses"
+}
+# The agent's own run data, Windows settings that describe no person and no network, and an adapter's own name and
+# description (named as "network adapters").
+$own23 = @("schemaVersion", "tool", "toolVersion", "timestamp", "target", "checks", "findings", "overallStatus", "services",
+           "wcmMinimizeConnections", "consent", "watch",
+           "adapter.name", "adapter.description", "adapter.type", "adapter.status")
+$all23 = @($pfKeys23) + @($chKeys23) + @($later23) + @($naKeys23)
+$open23 = @($all23 | Where-Object { -not $named23.ContainsKey($_) -and $own23 -notcontains $_ })
+$unsaid23 = @($all23 | Where-Object { $named23.ContainsKey($_) -and -not $n23.Contains($named23[$_]) })
+Check "23b every pre-flight field - the record, its checks, what the run adds later, the adapter records - is named in the notice or is the agent's own run data" (
+    $pf23.Count -eq 1 -and $pfKeys23.Count -ge 10 -and $chKeys23.Count -ge 8 -and $later23.Count -ge 4 -and $naKeys23.Count -ge 6 -and
+    $open23.Count -eq 0 -and $unsaid23.Count -eq 0) (
+    "records $($pf23.Count), later $($later23.Count), adapter fields $($naKeys23.Count); not classified: $($open23 -join ', '); classified but not in the notice: $($unsaid23 -join ', ')")
+Check "23b2 the notice says 802.1X frames only, from every adapter, names the key handshake of networks joined or hosted and the network drivers, and says no passwords or user content" (
+    $n23.Contains("802.1X (EAPOL) frames only, from every network adapter") -and $n23.Contains("key handshake of each Wi-Fi network the device joins or hosts") -and
+    $n23.Contains("network drivers installed") -and $n23.Contains("No passwords or user content")) ""
+
+# Stand-ins shared by the blocks run below: a fake pktmon that records its calls, and a Stop-AgentRun that records why
+# it was called and throws instead of exiting, so this test keeps running.
+$script:Calls23 = New-Object System.Collections.ArrayList
+$script:AddExit23 = 0; $script:StartExits23 = @(0); $script:StartCall23 = 0; $script:List23 = ""; $script:Stop23 = $null
+$script:Etl2TxtBytes23 = 5000
+function FakePktmon23 {
+    $a = @($args | ForEach-Object { "$_" })
+    [void]$script:Calls23.Add($a -join ' ')
+    $global:LASTEXITCODE = 0
+    if ($a.Count -ge 2 -and $a[0] -eq 'filter' -and $a[1] -eq 'add') { $global:LASTEXITCODE = $script:AddExit23; return }
+    if ($a.Count -ge 2 -and $a[0] -eq 'filter' -and $a[1] -eq 'list') { return $script:List23 }
+    # Each 'start' takes the next exit code (the agent falls back to a second start when the first fails).
+    if ($a.Count -ge 1 -and $a[0] -eq 'start') {
+        $ex = @($script:StartExits23)
+        $global:LASTEXITCODE = if ($script:StartCall23 -lt $ex.Count) { $ex[$script:StartCall23] } else { 0 }
+        $script:StartCall23++
+        return
+    }
+    # 'etl2txt' writes a text of the given size to its -o path.
+    if ($a.Count -ge 1 -and $a[0] -eq 'etl2txt') {
+        $i = [array]::IndexOf($a, '-o')
+        if ($i -ge 0) { [IO.File]::WriteAllText($a[$i + 1], ('x' * $script:Etl2TxtBytes23)) }
+        return
+    }
+}
+$stopStub23 = { param([string]$Reason, [string]$Advice, [string[]]$Files) $script:Stop23 = [pscustomobject]@{ Reason = $Reason; Advice = $Advice; Files = @($Files) }; throw "AGENT-STOP" }
+function Get-AgentBlock23 {
+    param([string]$From, [string]$To, [switch]$Inclusive)
+    $i = $agentText.IndexOf($From)
+    $j = if ($i -ge 0) { $agentText.IndexOf($To, $i) } else { -1 }
+    if ($i -lt 0 -or $j -lt 0) { return "" }
+    $end = if ($Inclusive) { $agentText.IndexOf("`n", $j) } else { $j }
+    if ($end -lt 0) { $end = $agentText.Length }
+    return $agentText.Substring($i, $end - $i)
+}
+
+# The filter block - the agent's own lines from 'filter add' to 'pktmon start' - on the fake pktmon. It stops before
+# pktmon starts when the filter cannot be set, or when the list read back shows more than one filter (counted by row
+# number only: names and words are not read). Exactly one filter starts the capture confirmed; a list with none to
+# count starts it unconfirmed, and the capture is then checked afterwards (23g).
+$blk23 = Get-AgentBlock23 -From '    & $pktmon filter add $script:PktmonOwnFilter -d 0x888E' -To "    # For the report (v5.50): the capture's own start"
+$sb23 = [scriptblock]::Create($blk23)
+$none23 = Join-Path (Join-Path ([IO.Path]::GetTempPath()) ("ii-none-" + [guid]::NewGuid().ToString("N"))) "8021x-packets.txt"
+function Invoke-FilterBlock23 {
+    param([int]$AddExit, [string]$List, [int[]]$StartExits = @(0), [string]$TxtFile = $none23)
+    $script:Calls23.Clear(); $script:AddExit23 = $AddExit; $script:StartExits23 = $StartExits; $script:StartCall23 = 0; $script:List23 = $List; $script:Stop23 = $null
+    $script:PktmonOwnFilter = $own; $script:CaptureRunning = $null
+    $o = & {
+        function Get-CimInstance { [pscustomobject]@{ NumberOfLogicalProcessors = 4 } }
+        Set-Item -Path Function:\Stop-AgentRun -Value $stopStub23
+        $pktmon = 'FakePktmon23'; $EtlFile = 'C:\ii-test\8021x.etl'; $PreflightFile = 'C:\ii-test\preflight-T.json'
+        try { & $sb23 } catch { if ("$_" -ne 'AGENT-STOP') { throw } }
+    } 6>&1 | Out-String
+    return [pscustomobject]@{ Stop = $script:Stop23; Started = [bool](@($script:Calls23 | Where-Object { $_ -match '^start ' }).Count); Out = $o
+                              Running = $script:CaptureRunning }
+}
+$onlyOwn23 = Format-FakePktmonList -Specs @("$own -d 0x888E")
+$withDef23 = Format-FakePktmonList -Specs (@("$own -d 0x888E") + $verifiedAdds)
+$defOnly23 = Format-FakePktmonList -Specs $verifiedAdds
+# The agent's own filter shown under a shortened name: the count does not read names, so a layout that differs this
+# way cannot stop every run.
+$shortOwn23 = $onlyOwn23 -replace [regex]::Escape($own), 'IdentityInspec~1'
+$r23a = Invoke-FilterBlock23 -AddExit 87 -List $onlyOwn23
+$r23b = Invoke-FilterBlock23 -AddExit 0 -List $onlyOwn23
+$c23b = $script:FilterConfirmed
+$r23c = Invoke-FilterBlock23 -AddExit 0 -List $withDef23
+$r23d = Invoke-FilterBlock23 -AddExit 0 -List "Failed to communicate with the PktMon driver: Access is denied."
+$c23d = $script:FilterConfirmed
+$r23e = Invoke-FilterBlock23 -AddExit 0 -List $defOnly23
+$r23f = Invoke-FilterBlock23 -AddExit 0 -List "There are no packet filters."
+$r23s = Invoke-FilterBlock23 -AddExit 0 -List $shortOwn23
+$c23s = $script:FilterConfirmed
+$r23t = Invoke-FilterBlock23 -AddExit 0 -List (Format-FakePktmonList -Specs @("$own -d 0x888E", 'SenseNdr -t UDP'))
+# The first 'pktmon start' fails and the fallback works: the capture runs. Both fail: no capture runs, so the agent
+# stops before the trigger, deleting this run's pre-flight.
+$r23v = Invoke-FilterBlock23 -AddExit 0 -List $onlyOwn23 -StartExits @(5, 0)
+$r23u = Invoke-FilterBlock23 -AddExit 0 -List $onlyOwn23 -StartExits @(5, 5)
+$starts23u = @($script:Calls23 | Where-Object { $_ -match '^start ' }).Count
+$script:FilterConfirmed = $null; $script:CaptureRunning = $null
+$why23 = { param($r) if ($r.Stop) { $r.Stop.Reason } else { "" } }
+Check "23c the filter block on a fake pktmon: a failed filter, or more than one filter listed, stops before pktmon starts; exactly one filter starts it confirmed; a list with none to count starts it unconfirmed; a pktmon that cannot start stops the run" (
+    $blk23.Length -gt 0 -and (Get-PktmonFilterCount -ListText $withDef23) -eq 14 -and
+    $r23a.Stop -and -not $r23a.Started -and (& $why23 $r23a) -match 'could not set its 802\.1X filter' -and (@($r23a.Stop.Files) -join ',') -eq 'C:\ii-test\preflight-T.json' -and
+    -not $r23b.Stop -and $r23b.Started -and $r23b.Out -match 'EAPOL only' -and $c23b -eq $true -and
+    $r23c.Stop -and -not $r23c.Started -and (& $why23 $r23c) -match 'lists 14 filters' -and
+    -not $r23d.Stop -and $r23d.Started -and $r23d.Out -match 'no filter the agent can count' -and $c23d -eq $false -and
+    $r23e.Stop -and -not $r23e.Started -and (& $why23 $r23e) -match 'lists 13 filters' -and
+    -not $r23f.Stop -and $r23f.Started -and
+    -not $r23s.Stop -and $r23s.Started -and $c23s -eq $true -and
+    $r23t.Stop -and -not $r23t.Started -and (& $why23 $r23t) -match 'lists 2 filters' -and
+    $r23b.Running -eq $true -and $r23u.Stop -and (& $why23 $r23u) -match 'could not start the capture \(exit code 5\)' -and
+    (@($r23u.Stop.Files) -join ',') -eq 'C:\ii-test\preflight-T.json' -and $starts23u -eq 2 -and
+    $r23u.Running -eq $false -and -not $r23v.Stop -and $r23v.Running -eq $true) (
+    "failed: $(& $why23 $r23a) | own: started $($r23b.Started), confirmed $c23b, running $($r23b.Running) | own+13: $(& $why23 $r23c) | unreadable: started $($r23d.Started), confirmed $c23d | 13 only: $(& $why23 $r23e) | none: started $($r23f.Started) | short name: started $($r23s.Started), confirmed $c23s | own+1: $(& $why23 $r23t) | first start fails, fallback works: running $($r23v.Running) | both fail: $(& $why23 $r23u)")
+
+# After the capture: it is exported and sent only when something confirmed that it holds 802.1X frames only - pktmon
+# listed exactly one filter, or the decoder read the whole capture and found 802.1X frames and nothing else. A packet
+# the decoder counted as not 802.1X always deletes it. Real files in a temporary folder; nothing else is touched.
+$blkG23 = Get-AgentBlock23 -From '    # The capture decoded into structured fields' -To '    $PcapFile = $TxtFile' -Inclusive
+$sbG23 = [scriptblock]::Create($blkG23)
+$xg23 = Join-Path ([IO.Path]::GetTempPath()) ("ii-exportblock-[1]-" + [guid]::NewGuid().ToString("N"))
+[void][IO.Directory]::CreateDirectory($xg23)
+function Invoke-ExportBlock23 {
+    param($Decode, [bool]$Confirmed = $true)
+    $script:Calls23.Clear(); $script:Stop23 = $null; $script:Decode23 = $Decode
+    $script:FilterConfirmed = $Confirmed; $script:CaptureRunning = $true
+    $out23g = @(& {
+        function Export-StructuredCapture { param($Etl, $OutFile) $script:Decode23 }
+        Set-Item -Path Function:\Stop-AgentRun -Value $stopStub23
+        $pktmon = 'FakePktmon23'; $EtlFile = Join-Path $xg23 '8021x.etl'; $TxtFile = Join-Path $xg23 '8021x-packets.txt'
+        $PktmonJsonFile = Join-Path $xg23 'pktmon-T.json'; $PreflightFile = Join-Path $xg23 'preflight-T.json'
+        try { & $sbG23 } catch { if ("$_" -ne 'AGENT-STOP') { throw } }
+    } 6>&1 | ForEach-Object { "$_" })
+    return [pscustomobject]@{ Stop = $script:Stop23; Exported = [bool](@($script:Calls23 | Where-Object { $_ -match '^etl2txt ' }).Count); Out = ($out23g -join ' | ') }
+}
+$g23a = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 0; errors = 0; processTrace = 0; ms = 5 } -Confirmed $false
+# Packets without pktmon's packet type were judged by both frame rules: they confirm nothing on their own, and a count
+# that is missing confirms nothing either; the filter's confirmation still stands.
+$g23u = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 5; errors = 0; processTrace = 0; ms = 5 } -Confirmed $false
+$g23v = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 5; errors = 0; processTrace = 0; ms = 5 }
+$g23w = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; errors = 0; processTrace = 0; ms = 5 } -Confirmed $false
+# Any other count that is missing confirms nothing either: the errors (read as "could not read the whole capture") and
+# the packets not 802.1X.
+$g23x = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 0; processTrace = 0; ms = 5 } -Confirmed $false
+$g23y = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; untyped = 0; errors = 0; processTrace = 0; ms = 5 } -Confirmed $false
+$g23b = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 3; untyped = 0; errors = 0; processTrace = 0; ms = 5 }
+$g23b1 = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 1; untyped = 0; errors = 0; processTrace = 0; ms = 5 }
+# ProcessTrace stopped before the end of the file, or its result could not be read: the decoder confirms nothing.
+$g23p = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 0; errors = 0; processTrace = 1223; ms = 5 } -Confirmed $false
+$g23q = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 0; errors = 0; processTrace = $null; ms = 5 } -Confirmed $false
+$g23c = Invoke-ExportBlock23 -Decode @{ ok = $false; error = "OpenTrace failed (2)" }
+# The decode read the capture but its file could not be saved: the packets it counted that are not 802.1X still
+# delete the capture, also with the filter list confirmed.
+$g23s = Invoke-ExportBlock23 -Decode @{ ok = $false; decoded = $true; error = "the structured decode could not be saved: disk full"; packets = 24; other = 300; nonEapol = 3; untyped = 0; errors = 0; processTrace = 0; ms = 5 }
+# A clean, complete decode whose file could not be saved still confirms the capture: the file is not the evidence.
+$g23t = Invoke-ExportBlock23 -Decode @{ ok = $false; decoded = $true; error = "the structured decode could not be saved: disk full"; packets = 24; other = 300; nonEapol = 0; untyped = 0; errors = 0; processTrace = 0; ms = 5 } -Confirmed $false
+$g23d = Invoke-ExportBlock23 -Decode @{ ok = $false; error = "OpenTrace failed (2)" } -Confirmed $false
+# A decoder that read the file but recognised no packet, or could not decode some records, confirms nothing; with the
+# filter list unconfirmed too, the capture goes. With the list confirmed, it is exported.
+$g23f = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 0; other = 300; nonEapol = 0; untyped = 0; errors = 0; processTrace = 0; ms = 5 } -Confirmed $false
+$g23g = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 24; other = 300; nonEapol = 0; untyped = 0; errors = 2; processTrace = 0; ms = 5 } -Confirmed $false
+$g23h = Invoke-ExportBlock23 -Decode @{ ok = $true; decoded = $true; packets = 0; other = 300; nonEapol = 0; untyped = 0; errors = 0; processTrace = 0; ms = 5 }
+$script:FilterConfirmed = $null; $script:CaptureRunning = $null; $script:TextExported = $null
+$gFiles23 = if ($g23b.Stop) { @($g23b.Stop.Files) -join ',' } else { "" }
+$gWant23 = (@('8021x.etl', 'pktmon-T.json', 'preflight-T.json') | ForEach-Object { Join-Path $xg23 $_ }) -join ','
+Remove-Item -LiteralPath $xg23 -Recurse -Force -ErrorAction SilentlyContinue
+$st23g = { param($r) if ($r.Stop) { 'deleted' } elseif ($r.Exported) { 'exported' } else { 'neither' } }
+Check "23g a capture is exported only when pktmon listed one filter or the decoder read all of it, judged every packet by its pktmon packet type and found 802.1X frames and nothing else; a counted foreign packet always deletes it, before the text export" (
+    $blkG23.Length -gt 0 -and -not $g23a.Stop -and $g23a.Exported -and
+    $g23b.Stop -and -not $g23b.Exported -and $g23b.Stop.Reason -match '3 packet\(s\) the agent could not confirm as 802\.1X' -and
+    $gFiles23 -eq $gWant23 -and
+    $g23b1.Stop -and -not $g23b1.Exported -and
+    -not $g23c.Stop -and $g23c.Exported -and
+    $g23s.Stop -and -not $g23s.Exported -and $g23s.Stop.Reason -match '3 packet\(s\) the agent could not confirm as 802\.1X' -and
+    -not $g23t.Stop -and $g23t.Exported -and $g23t.Out -match 'Structured decode: 24 EAPOL frame' -and $g23t.Out -match 'could not be saved: disk full - the report will use the text export' -and $g23t.Out -notmatch 'Structured decode failed' -and
+    $g23d.Stop -and -not $g23d.Exported -and $g23d.Stop.Reason -match 'Nothing confirmed' -and
+    $g23f.Stop -and $g23g.Stop -and -not $g23h.Stop -and $g23h.Exported -and $g23p.Stop -and -not $g23p.Exported -and $g23q.Stop -and
+    $g23u.Stop -and -not $g23u.Exported -and $g23u.Stop.Reason -match 'pktmon gave 5 of its packets no packet type' -and $g23u.Stop.Advice -match 'a second run on this computer stops the same way' -and
+    -not $g23v.Stop -and $g23v.Exported -and
+    $g23w.Stop -and -not $g23w.Exported -and $g23w.Stop.Reason -match 'pktmon gave packets no packet type' -and
+    $g23x.Stop -and -not $g23x.Exported -and $g23x.Stop.Reason -match 'could not read the whole capture' -and
+    $g23y.Stop -and -not $g23y.Exported -and $g23y.Stop.Reason -match 'the decoder could not confirm it' -and
+    $g23d.Stop.Reason -match 'could not read the whole capture' -and $g23d.Stop.Advice -match 'Run the agent again; if it stops the same way' -and
+    $g23g.Stop.Reason -match 'could not read the whole capture' -and $g23p.Stop.Reason -match 'could not read the whole capture' -and
+    $g23f.Stop.Reason -match 'found no 802\.1X frame' -and $g23f.Stop.Advice -match 'run the agent again and let it connect' -and
+    $g23b.Stop.Advice -match 'Restarting the computer') (
+    "clean: $(& $st23g $g23a) | 3 foreign: $(& $st23g $g23b), files $gFiles23 | 1 foreign: $(& $st23g $g23b1) | file not saved, 3 foreign: $(& $st23g $g23s) | file not saved, clean: $(& $st23g $g23t) | unreadable, one filter: $(& $st23g $g23c) | unreadable, unconfirmed: $(& $st23g $g23d) | no packet seen, unconfirmed: $(& $st23g $g23f) | errors, unconfirmed: $(& $st23g $g23g) | no packet seen, one filter: $(& $st23g $g23h) | ProcessTrace stopped early, unconfirmed: $(& $st23g $g23p) | untyped, unconfirmed: $(& $st23g $g23u) | untyped, one filter: $(& $st23g $g23v) | untyped count missing, unconfirmed: $(& $st23g $g23w) | errors count missing: $(& $st23g $g23x) | non-802.1X count missing: $(& $st23g $g23y)")
+
+# The capture try: its last line marks a capture that finished, and its finally - run here on stand-ins - turns the
+# event logs back only when it did not (Ctrl+C, an error, a stop from inside), and brings -CaptureWireless's wired
+# adapters back. Outside it, between turning the logs on and reading them, every stop goes through Stop-AgentRun:
+# there is no bare exit there.
+$capTry23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Finally -and
+    $n.Finally.Extent.Text -match 'Restore-PktmonFilters' }, $true))
+$lastOk23 = $false; $flagOk23 = $false; $fin23 = "{}"
+# The flag is set exactly twice in the whole agent: false right before the try, true as its last line. A second "true"
+# anywhere else would mark an unfinished capture as finished, and its finally would leave the logs on.
+$flagSets23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:CaptureTryDone' }, $true)).Count
+if ($capTry23.Count -eq 1) {
+    $st23s = @($capTry23[0].Body.Statements)
+    $lastOk23 = $st23s.Count -gt 0 -and $st23s[$st23s.Count - 1].Extent.Text -eq '$script:CaptureTryDone = $true'
+    $flagOk23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Extent.Text -eq '$script:CaptureTryDone = $false' }, $true) |
+        Where-Object { $_.Extent.StartLineNumber -lt $capTry23[0].Extent.StartLineNumber -and $_.Extent.StartLineNumber -ge $capTry23[0].Extent.StartLineNumber - 3 }).Count -eq 1
+    $fin23 = $capTry23[0].Finally.Extent.Text
+}
+$sbF23 = [scriptblock]::Create($fin23.Substring(1, $fin23.Length - 2))
+function Invoke-CaptureFinally23 {
+    param([bool]$Done, $Wired, $Adapters = $null, [string[]]$EnableFails = @(), [bool]$TaskGone = $true, $FailsafeAt = $null)
+    $script:FinCalls23 = New-Object System.Collections.ArrayList
+    $script:CaptureTryDone = $Done; $script:CaptureStartedAt = Get-Date; $script:PktmonState = $null; $script:EapolFilterOn = $true
+    $script:FailsafeAt = if ($null -ne $FailsafeAt) { $FailsafeAt } else { (Get-Date).AddMinutes(4) }
+    # Windows' adapters when the finally runs: by default each wired adapter as the run left it, disabled.
+    $script:Adapters23 = if ($null -ne $Adapters) { @($Adapters) } else { @($Wired | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Name = $_.Name; InterfaceGuid = $_.InterfaceGuid; Status = 'Disabled' } }) }
+    $script:EnableFails23 = @($EnableFails); $script:TaskGone23 = $TaskGone
+    $out23 = @(& {
+        function Restore-Capi2Log { [void]$script:FinCalls23.Add('capi2') }
+        function Restore-SupplicantLogs { [void]$script:FinCalls23.Add('supplicant') }
+        function Restore-PktmonFilters { [void]$script:FinCalls23.Add('filters') }
+        function Restore-ConsoleQuickEdit { }
+        function Disable-WatchKeepAwake { }
+        # Like the real cmdlets, -Name is a wildcard pattern: 'Ethernet [Dock]' does not find the adapter of that name.
+        # An enable turns a disabled adapter on, unless the case has it fail quietly; one that is not present stays so.
+        function Enable-NetAdapter { [CmdletBinding(SupportsShouldProcess)] param([string]$Name)
+            [void]$script:FinCalls23.Add("enable:$Name")
+            foreach ($x in @($script:Adapters23 | Where-Object { $_.Name -like $Name -and $_.Status -eq 'Disabled' -and $script:EnableFails23 -notcontains $_.Name })) { $x.Status = 'Up' } }
+        # Each read is a snapshot, as the real cmdlet's objects are: a read made before the enable keeps the old state.
+        function Get-NetAdapter { [CmdletBinding()] param([string]$Name)
+            $byName = $PSBoundParameters.ContainsKey('Name')
+            @($script:Adapters23 | Where-Object { -not $byName -or $_.Name -like $Name } |
+                ForEach-Object { [pscustomobject]@{ Name = $_.Name; InterfaceGuid = $_.InterfaceGuid; Status = $_.Status } }) }
+        function Remove-NetFailsafe { param([string]$Name) [void]$script:FinCalls23.Add("failsafe:$Name"); $script:TaskGone23 }
+        function Start-Sleep { }
+        $pktmon = 'FakePktmon23'
+        $cwWired = $Wired; $cwTask = if ($Wired) { 'IdentityInspector-NetFailsafe' } else { $null }
+        & $sbF23
+    } 6>&1 | ForEach-Object { "$_" })
+    $script:FinOut23 = $out23 -join ' | '
+    return (@($script:FinCalls23) -join ',')
+}
+$eth23 = [pscustomobject]@{ Name = 'Ethernet'; InterfaceGuid = '{11111111-1111-1111-1111-111111111111}' }
+$eth2_23 = [pscustomobject]@{ Name = 'Ethernet 2'; InterfaceGuid = '{44444444-4444-4444-4444-444444444444}' }
+$dock23 = [pscustomobject]@{ Name = 'Ethernet [Dock]'; InterfaceGuid = '{22222222-2222-2222-2222-222222222222}' }
+$with23 = { param($a, [string]$status) [pscustomobject]@{ Name = $a.Name; InterfaceGuid = $a.InterfaceGuid; Status = $status } }
+$c23a = Invoke-CaptureFinally23 -Done $false -Wired $null
+$c23b = Invoke-CaptureFinally23 -Done $true -Wired $null
+$c23c = Invoke-CaptureFinally23 -Done $true -Wired @($eth23); $o23c = $script:FinOut23
+# An enable that failed quietly: the adapter is still disabled, so the failsafe task stays armed, and the message gives
+# its time - or says that time has passed. So does an adapter that is not found any more or not present (unplugged
+# during the run), and two adapters of which only the second is not back.
+$c23w = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -EnableFails @('Ethernet'); $o23w = $script:FinOut23
+$c23p = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -EnableFails @('Ethernet') -FailsafeAt (Get-Date).AddMinutes(-1); $o23p = $script:FinOut23
+$c23n = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -Adapters @([pscustomobject]@{ Name = 'Wi-Fi'; InterfaceGuid = '{33333333-3333-3333-3333-333333333333}'; Status = 'Up' })
+$c23x = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -Adapters @(& $with23 $eth23 'Not Present')
+$c23y = Invoke-CaptureFinally23 -Done $true -Wired @($eth23, $eth2_23) -EnableFails @('Ethernet 2')
+# Found by GUID: an adapter renamed during the run and up again is back. A name with wildcard characters, which the
+# disable could not find either (still up), is back too.
+$c23r = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -Adapters @([pscustomobject]@{ Name = 'Ethernet 9'; InterfaceGuid = $eth23.InterfaceGuid; Status = 'Up' })
+$c23z = Invoke-CaptureFinally23 -Done $true -Wired @($dock23) -Adapters @(& $with23 $dock23 'Up')
+# All back, but the failsafe task could not be removed: the message says so.
+$c23g = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -TaskGone $false; $o23g = $script:FinOut23
+$c23q = Invoke-CaptureFinally23 -Done $true -Wired @($eth23) -TaskGone $false -FailsafeAt (Get-Date).AddMinutes(-1); $o23q = $script:FinOut23
+$script:CaptureTryDone = $null; $script:CaptureStartedAt = $null; $script:PktmonState = $null; $script:EapolFilterOn = $null; $script:FailsafeAt = $null
+# Main flow only: the restore functions also clear these variables.
+$inFn23 = { param($n) $q = $n.Parent; while ($q) { if ($q -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $true }; $q = $q.Parent }; return $false }
+$lEn23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:Capi2WasDisabled' -and $n.Right.Extent.Text -eq '$false' }, $true) |
+    Where-Object { -not (& $inFn23 $_) } | ForEach-Object { $_.Extent.StartLineNumber } | Sort-Object)
+$lRd23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:EventLogData' }, $true) | ForEach-Object { $_.Extent.StartLineNumber } | Sort-Object)
+$bare23 = -1; $stops23 = 0
+if ($lEn23.Count -and $lRd23.Count) {
+    $bare23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExitStatementAst] }, $true) |
+        Where-Object { $_.Extent.StartLineNumber -gt $lEn23[0] -and $_.Extent.StartLineNumber -lt $lRd23[0] -and -not (& $inFn23 $_) }).Count
+    $stops23 = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Stop-AgentRun' }, $true) |
+        Where-Object { $_.Extent.StartLineNumber -gt $lEn23[0] -and $_.Extent.StartLineNumber -lt $lRd23[0] }).Count
+}
+Check "23d the capture try marks a finished capture on its last line; its finally turns the logs back only when it did not finish, brings the wired adapters back and clears the failsafe only when they are; no bare exit between turning the logs on and reading them" (
+    $capTry23.Count -eq 1 -and $lastOk23 -and $flagOk23 -and $flagSets23 -eq 2 -and $c23a -eq 'capi2,supplicant' -and $c23b -eq '' -and
+    $c23c -eq 'enable:Ethernet,failsafe:IdentityInspector-NetFailsafe' -and $o23c -match 'failsafe cleared' -and
+    $c23w -eq 'enable:Ethernet' -and $o23w -match 'stays armed: at \d\d:\d\d:\d\d it re-enables ALL network adapters' -and
+    $c23p -eq 'enable:Ethernet' -and $o23p -match 'was due at \d\d:\d\d:\d\d - turn them on in Network Connections' -and $o23p -notmatch 'stays armed' -and
+    $c23n -eq 'enable:Ethernet' -and $c23x -eq 'enable:Ethernet' -and $c23y -eq 'enable:Ethernet,enable:Ethernet 2' -and
+    $c23r -eq 'enable:Ethernet,failsafe:IdentityInspector-NetFailsafe' -and $c23z -eq 'enable:Ethernet [Dock],failsafe:IdentityInspector-NetFailsafe' -and
+    $c23g -eq 'enable:Ethernet,failsafe:IdentityInspector-NetFailsafe' -and $o23g -match 'could not be removed: at \d\d:\d\d:\d\d it re-enables ALL network adapters' -and $o23g -notmatch 'failsafe cleared' -and
+    $c23q -eq 'enable:Ethernet,failsafe:IdentityInspector-NetFailsafe' -and $o23q -match 'could not be removed: it was due at \d\d:\d\d:\d\d' -and $o23q -notmatch 're-enables' -and
+    $bare23 -eq 0 -and $stops23 -ge 3) (
+    "try $($capTry23.Count), last line $lastOk23, flag before $flagOk23, flag set $flagSets23 time(s) | not done: $c23a | done: $c23b | wired: $c23c | still disabled: $c23w | due time passed: $c23p | not found: $c23n | not present: $c23x | second not back: $c23y | renamed: $c23r | wildcard name: $c23z | task not removed: $c23g ($o23g) | not removed, time passed: $o23q | bare exits $bare23, Stop-AgentRun calls $stops23")
+
+# Stop-AgentRun itself, in its own process (it exits). With CAPI2 and a supplicant log turned on by the run (stand-in
+# logs: Get-WinEvent is replaced there, nothing on this machine changes), it turns both back, deletes the files it is
+# given, names a file it could not delete (held open), says why and what to do, and exits 1 without running anything
+# after it.
+$sar23 = $null
+try {
+    $fnText23 = @("Write-OK", "Write-Inf", "Write-Err", "Remove-CaptureFiles", "Restore-Capi2Log", "Restore-SupplicantLogs", "Stop-AgentRun") | ForEach-Object {
+        $nm = $_; $d = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $nm }, $true)
+        if ($d) { $d.Extent.Text } else { throw "missing function $nm" } }
+    $dir23 = Join-Path ([IO.Path]::GetTempPath()) ("ii-stop-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir23 | Out-Null
+    $f1 = Join-Path $dir23 "preflight-T.json"; $f2 = Join-Path $dir23 "8021x.etl"; $f3 = Join-Path $dir23 "pktmon-T.json"
+    Set-Content -LiteralPath $f1 -Value "x"; Set-Content -LiteralPath $f2 -Value "x"; Set-Content -LiteralPath $f3 -Value "x"
+    $child23 = Join-Path $dir23 "stop.ps1"
+    $body23 = @($fnText23) + @(
+        'function New-FakeLog { param([string]$Name) $o = [pscustomobject]@{ LogName = $Name; IsEnabled = $true; MaximumSizeInBytes = [long]67108864 }; $o | Add-Member -MemberType ScriptMethod -Name SaveChanges -Value { Write-Host ("SAVED " + $this.LogName + " " + $this.IsEnabled) }; $o }',
+        '$fakeLogs = @{ "Microsoft-Windows-CAPI2/Operational" = (New-FakeLog "CAPI2"); "LogA" = (New-FakeLog "LogA") }',
+        'function Get-WinEvent { [CmdletBinding()] param([string]$ListLog) if ($fakeLogs.ContainsKey($ListLog)) { return $fakeLogs[$ListLog] }; throw "no log $ListLog" }',
+        '$script:Capi2WasDisabled = $true; $script:Capi2OrigMaxBytes = [long]1048576; $script:SupplicantLogsEnabled = @("LogA")',
+        ('$held = [System.IO.File]::Open(''' + $f3 + ''', ''Open'', ''Read'', ''None'')'),
+        ('Stop-AgentRun -Reason "R-TEST reason" -Advice "A-TEST advice" -Files @(''' + $f1 + ''', ''' + $f2 + ''', ''' + $f3 + ''', "")'),
+        'Write-Host "AFTER-EXIT"')
+    Set-Content -LiteralPath $child23 -Value ($body23 -join "`r`n") -Encoding ASCII
+    $out23 = @(& $trigExe -NoProfile -ExecutionPolicy Bypass -File $child23 2>&1 | ForEach-Object { "$_" -replace '\[[0-9;]*m', '' }) -join ' | '
+    $sar23 = [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out23; Gone = -not ((Test-Path -LiteralPath $f1) -or (Test-Path -LiteralPath $f2)); Held = (Test-Path -LiteralPath $f3) }
+    Remove-Item -LiteralPath $dir23 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { $sar23 = [pscustomobject]@{ Code = -1; Out = "error: $_"; Gone = $false; Held = $false } }
+Check "23h Stop-AgentRun turns the logs back, deletes the files it is given, names one it could not delete, says why and what to do, and exits 1 before anything after it runs" (
+    $sar23.Code -eq 1 -and $sar23.Gone -and $sar23.Held -and $sar23.Out -match 'SAVED CAPI2 False' -and $sar23.Out -match 'CAPI2 log size restored' -and
+    $sar23.Out -match 'SAVED LogA False' -and $sar23.Out -match 'R-TEST reason' -and $sar23.Out -match 'A-TEST advice' -and
+    $sar23.Out -match 'Deleted the 2 file\(s\)' -and $sar23.Out -match 'Could not delete .*pktmon-T\.json' -and $sar23.Out -notmatch 'AFTER-EXIT') (
+    "exit $($sar23.Code), deleted $($sar23.Gone), held file kept $($sar23.Held): $($sar23.Out)")
+
+# Wiring the stand-ins above cannot see: the decoder's count reaches the caller (23o runs the function itself), the WLAN-AutoConfig log that Get-AuthEventLogs may turn on is tracked for the
+# restore, and a wired profile's export is deleted before it is parsed (a profile that does not parse leaves nothing).
+$esc23 = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Export-StructuredCapture' }, $true)
+$gae23 = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AuthEventLogs' }, $true)
+$gwp23 = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-WiredProfiles' }, $true)
+$escOk23 = $esc23 -and $esc23.Extent.Text -match 'nonEapol\s*=\s*\[IIEtlDecoderV2\]::LastNonEapol' -and $esc23.Extent.Text -match 'processTrace\s*=\s*\$pt' -and
+    $esc23.Extent.Text -match '\$pt\s*=\s*Get-DecodeTraceResult\s+-Json\s+\$json' -and
+    $esc23.Extent.Text.IndexOf('nonEapol = [IIEtlDecoderV2]::LastNonEapol') -lt $esc23.Extent.Text.IndexOf('WriteAllText($OutFile, $json, $utf8)') -and
+    $esc23.Extent.Text -match 'try \{ \[System\.IO\.File\]::WriteAllText\(\$OutFile, \$json, \$utf8\) \}\s*\r?\n\s*catch \{(?:(?!return \$r)[\s\S])*?\$r\.ok = \$false(?:(?!return \$r)[\s\S])*?Write-DecodeErrorJson -OutFile \$OutFile -Message \$r\.error'
+$gaeOk23 = $gae23 -and $gae23.Extent.Text -match 'SupplicantLogsEnabled\s*=\s*@\(\$script:SupplicantLogsEnabled\)\s*\+\s*"Microsoft-Windows-WLAN-AutoConfig/Operational"'
+$gwpOk23 = $false
+if ($gwp23) {
+    $tx = $gwp23.Extent.Text
+    $iRm = $tx.IndexOf('Remove-Item $expDir -Recurse -Force -ErrorAction SilentlyContinue', $tx.IndexOf('$rawXml = Get-Content'))
+    $gwpOk23 = $tx.IndexOf('$rawXml = Get-Content') -gt 0 -and $iRm -gt 0 -and $iRm -lt $tx.IndexOf('$xml = [xml]$rawXml')
+}
+# On a normal run Get-AuthEventLogs is what turns the logs back: CAPI2 after it is read, the supplicant logs at the end.
+$gaeCalls23 = if ($gae23) { @($gae23.Body.FindAll({ param($m) $m -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() }) } else { @() }
+$iC2r23 = [array]::IndexOf($gaeCalls23, 'Get-Capi2AuthWindow'); $iC2x23 = [array]::IndexOf($gaeCalls23, 'Restore-Capi2Log'); $iSup23 = [array]::LastIndexOf($gaeCalls23, 'Restore-SupplicantLogs')
+$gaeRestore23 = $iC2r23 -ge 0 -and $iC2x23 -gt $iC2r23 -and $iSup23 -gt $iC2x23
+Check "23i wiring: the decoder's count of packets that are not 802.1X is returned; Get-AuthEventLogs tracks the WLAN log it turns on and turns CAPI2 (after reading it) and the supplicant logs back; Get-WiredProfiles deletes its export before parsing it" (
+    $escOk23 -and $gaeOk23 -and $gaeRestore23 -and $gwpOk23) "count returned $escOk23 | WLAN tracked $gaeOk23 | restores in Get-AuthEventLogs $gaeRestore23 ($iC2r23/$iC2x23/$iSup23) | wired export deleted first $gwpOk23"
+
+# A run from the USB stick: once the results file holds the run's files, the loose copies on this computer - and the
+# trace - go, as after an upload. On a stick it cannot write, the results file lands in the capture folder and is kept
+# there. With no results file at all, every file stays (it is all there is to send). The trace and the packets text
+# have fixed names, so they go only when this run captured them and its export wrote the text (in a capture run a
+# failed export stops the run before this; the cases below set the flag directly, with no text or with one there).
+$kit23 = $null
+try {
+    $kd23 = Join-Path ([IO.Path]::GetTempPath()) ("ii-kit-" + [guid]::NewGuid().ToString("N"))
+    $od23 = Join-Path $kd23 "capture"; $stick23 = Join-Path $kd23 "stick"
+    New-Item -ItemType Directory -Path $od23, $stick23 | Out-Null
+    $names23 = @("8021x-packets.txt", "preflight-T.json", "events-T.json", "pktmon-T.json", "8021x.etl")
+    $run23 = {
+        param($kitDir, $outDir, [bool]$captured, [bool]$noText = $false, [bool]$exported = $true)
+        $f = @($names23 | ForEach-Object { $p = Join-Path $od23 $_; Set-Content -LiteralPath $p -Value ("x-" + $_); $p })
+        if ($noText) { Remove-Item -LiteralPath $f[0] -Force }
+        $TxtFile = $f[0]; $PreflightFile = $f[1]; $EventsFile = $f[2]; $PktmonJsonFile = $f[3]; $EtlFile = $f[4]; $OutputDir = $outDir
+        $script:KitDir = $kitDir; $script:RunTs = "2026-11-27T10-00-00"; $script:CaptureRunning = $captured; $script:TextExported = $exported
+        [void]((Save-KitResults) 6>&1)
+        $zips = @(Get-ChildItem -LiteralPath $kitDir, $od23 -Filter "*.zip" -ErrorAction SilentlyContinue)
+        $entries = @()
+        foreach ($z in $zips) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zf = [System.IO.Compression.ZipFile]::OpenRead($z.FullName)
+            try { $entries += @($zf.Entries | Where-Object { $_.Length -gt 0 } | ForEach-Object { $_.Name }) } finally { $zf.Dispose() }
+        }
+        $left = @($names23 | Where-Object { Test-Path -LiteralPath (Join-Path $od23 $_) })
+        foreach ($z in $zips) { Remove-Item -LiteralPath $z.FullName -Force }
+        [pscustomobject]@{ Left = ($left -join ','); Zips = (@($zips | ForEach-Object { Split-Path $_.DirectoryName -Leaf }) -join ','); Entries = (@($entries | Sort-Object) -join ',') }
+    }
+    $full23 = (@("8021x-packets.txt", "events-T.json", "pktmon-T.json", "preflight-T.json") | Sort-Object) -join ','
+    $onStick23 = & $run23 $stick23 $od23 $true
+    $offStick23 = & $run23 (Join-Path $kd23 "no-such-stick") $od23 $true
+    $noZip23 = & $run23 (Join-Path $kd23 "no-such-stick") (Join-Path $kd23 "no-such-folder") $true
+    $noCap23 = & $run23 $stick23 $od23 $false
+    # This run's export wrote no text: the trace and any packets text there stay.
+    $noTxt23 = & $run23 $stick23 $od23 $true $true $false
+    $junk23 = & $run23 $stick23 $od23 $true $false $false
+    $kit23 = [pscustomobject]@{ On = $onStick23; Off = $offStick23; None = $noZip23; NoCap = $noCap23; NoTxt = $noTxt23; Junk = $junk23; Full = $full23 }
+    Remove-Item -LiteralPath $kd23 -Recurse -Force -ErrorAction SilentlyContinue
+    $script:CaptureRunning = $null; $script:TextExported = $null
+} catch { $kit23 = [pscustomobject]@{ On = $null; Off = $null; None = $null; NoCap = $null; NoTxt = $null; Junk = $null; Full = "error: $_" } }
+Check "23j a USB-stick run deletes the loose copies and the trace once a results file with the run's files is written - on the stick, or in the capture folder; without one it keeps them all; the fixed-name trace and text go only when this run captured them and its export wrote the text" (
+    $kit23.On -and $kit23.On.Left -eq '' -and $kit23.On.Zips -eq 'stick' -and $kit23.On.Entries -eq $kit23.Full -and
+    $kit23.Off.Left -eq '' -and $kit23.Off.Zips -eq 'capture' -and $kit23.Off.Entries -eq $kit23.Full -and
+    $kit23.None.Left -eq ($names23 -join ',') -and $kit23.None.Zips -eq '' -and
+    $kit23.NoCap.Left -eq '8021x-packets.txt,8021x.etl' -and $kit23.NoCap.Zips -eq 'stick' -and
+    $kit23.NoTxt.Left -eq '8021x.etl' -and $kit23.NoTxt.Zips -eq 'stick' -and
+    $kit23.Junk.Left -eq '8021x-packets.txt,8021x.etl' -and $kit23.Junk.Zips -eq 'stick') (
+    "on the stick: left '$($kit23.On.Left)', zip in $($kit23.On.Zips) holding $($kit23.On.Entries) | stick not writable: left '$($kit23.Off.Left)', zip in $($kit23.Off.Zips) | no results file: left '$($kit23.None.Left)' | nothing captured: left '$($kit23.NoCap.Left)' | no text export: left '$($kit23.NoTxt.Left)' | a text this export did not write: left '$($kit23.Junk.Left)'")
+
+# The text export itself, on a fake pktmon and real files. A packets text an earlier run left goes first, so it can
+# never stand in for this run's export; when it cannot go (held open by another program), the agent stops before it
+# exports, leaving that text alone. An export that writes no text of at least 100 bytes stops the run too, deleting
+# what this run wrote. The upload deletes the trace only for an exported capture.
+$exp23 = $null
+try {
+    $xd23 = Join-Path ([IO.Path]::GetTempPath()) ("ii-exp-[1]-" + [guid]::NewGuid().ToString("N"))
+    [void][IO.Directory]::CreateDirectory($xd23)
+    $blkL23 = Get-AgentBlock23 -From '    # The packets text has a fixed name' -To '    $PcapFile = $TxtFile' -Inclusive
+    $sbL23 = [scriptblock]::Create($blkL23)
+    $runL23 = {
+        param([string[]]$Writes, [string]$Leftover = "", [bool]$Hold = $false)
+        $txt = Join-Path $xd23 "8021x-packets.txt"
+        Remove-Item -LiteralPath $txt -Force -ErrorAction SilentlyContinue
+        if ($Leftover) { [IO.File]::WriteAllText($txt, $Leftover) }
+        $script:Writes23 = @($Writes); $script:Write23 = 0; $script:TextExported = $null; $script:Stop23 = $null
+        $fs = if ($Hold) { [IO.File]::Open($txt, 'Open', 'Read', 'Read') } else { $null }
+        try {
+            $o = @(& {
+                # Each etl2txt writes the next size given (-1: writes nothing); a file held open cannot be written.
+                function FakePktmon23 {
+                    $a = @($args | ForEach-Object { "$_" })
+                    $global:LASTEXITCODE = 0
+                    if ($a[0] -eq 'etl2txt') {
+                        $n = if ($script:Write23 -lt $script:Writes23.Count) { [int]$script:Writes23[$script:Write23] } else { -1 }
+                        $script:Write23++
+                        $outP = $a[[array]::IndexOf($a, '-o') + 1]
+                        if ($n -ge 0) { try { [IO.File]::WriteAllText($outP, ('x' * $n)) } catch { $global:LASTEXITCODE = 1 } }
+                    }
+                }
+                Set-Item -Path Function:\Stop-AgentRun -Value $stopStub23
+                $pktmon = 'FakePktmon23'; $EtlFile = Join-Path $xd23 '8021x.etl'; $TxtFile = $txt
+                $PktmonJsonFile = Join-Path $xd23 'pktmon-T.json'; $PreflightFile = Join-Path $xd23 'preflight-T.json'
+                try { & $sbL23 } catch { if ("$_" -ne 'AGENT-STOP') { throw } }
+            } 6>&1 | ForEach-Object { "$_" })
+        } finally { if ($fs) { $fs.Dispose() } }
+        $body = if (Test-Path -LiteralPath $txt) { [IO.File]::ReadAllText($txt) } else { "" }
+        $first = if ($body.Length) { $body.Substring(0, 1) } else { "" }
+        [pscustomobject]@{ Exported = $script:TextExported; Out = ($o -join ' | '); Stop = $script:Stop23; Runs = $script:Write23
+                           Size = $(if (Test-Path -LiteralPath $txt) { (Get-Item -LiteralPath $txt).Length } else { -1 }); First = $first }
+    }
+    $exp23 = [pscustomobject]@{
+        Ok           = & $runL23 @('5000')
+        Retry        = & $runL23 @('0', '5000')
+        Empty        = & $runL23 @('0', '0')
+        Short        = & $runL23 @('50', '50')
+        LeftoverOk   = & $runL23 @('5000') ('y' * 5000)
+        LeftoverNone = & $runL23 @('-1', '-1') ('y' * 5000)
+        Held         = & $runL23 @('5000') ('y' * 5000) $true
+    }
+    $exp23 | Add-Member -NotePropertyName Txt -NotePropertyValue (Join-Path $xd23 "8021x-packets.txt")
+    $exp23 | Add-Member -NotePropertyName Etl -NotePropertyValue (Join-Path $xd23 "8021x.etl")
+    Remove-Item -LiteralPath $xd23 -Recurse -Force -ErrorAction SilentlyContinue
+    $script:TextExported = $null; $script:Stop23 = $null
+} catch { $exp23 = "error: $_" }
+$upl23 = $agentText -match '\$script:UploadedFiles \+= @\(\$TxtFile\)\s*\r?\n\s*if \(\$script:TextExported\) \{ \$script:UploadedFiles \+= @\(\$EtlFile\) \}'
+$noExp23 = { param($r) $r.Stop -and $r.Stop.Reason -match 'could not export the capture to text' -and @($r.Stop.Files) -contains $exp23.Txt -and @($r.Stop.Files) -contains $exp23.Etl -and $r.Exported -eq $false }
+$why23l = { param($r) if ($r.Stop) { $r.Stop.Reason } else { "exported $($r.Exported)" } }
+Check "23l the text export: an earlier run's text is removed first, and one that cannot be removed stops the run before the export; an export without a text of at least 100 bytes stops it, deleting what this run wrote; the upload deletes the trace only for an exported capture" (
+    $exp23 -isnot [string] -and $blkL23.Length -gt 0 -and
+    -not $exp23.Ok.Stop -and $exp23.Ok.Exported -eq $true -and $exp23.Ok.Out -match 'Text export: .*\(5000 bytes\)' -and
+    -not $exp23.Retry.Stop -and $exp23.Retry.Exported -eq $true -and $exp23.Retry.Size -eq 5000 -and
+    (& $noExp23 $exp23.Empty) -and (& $noExp23 $exp23.Short) -and
+    -not $exp23.LeftoverOk.Stop -and $exp23.LeftoverOk.Exported -eq $true -and $exp23.LeftoverOk.First -eq 'x' -and
+    (& $noExp23 $exp23.LeftoverNone) -and $exp23.LeftoverNone.Size -eq -1 -and
+    $exp23.Held.Stop -and $exp23.Held.Stop.Reason -match 'open in another program' -and $exp23.Held.Runs -eq 0 -and
+    @($exp23.Held.Stop.Files) -notcontains $exp23.Txt -and @($exp23.Held.Stop.Files) -contains $exp23.Etl -and $exp23.Held.Size -eq 5000 -and $exp23.Held.First -eq 'y' -and
+    $upl23) (
+    $(if ($exp23 -is [string]) { $exp23 } else { "ok: $(& $why23l $exp23.Ok) | retry: $(& $why23l $exp23.Retry) | empty: $(& $why23l $exp23.Empty) | short: $(& $why23l $exp23.Short) | earlier text, then a good export: $(& $why23l $exp23.LeftoverOk), first '$($exp23.LeftoverOk.First)' | earlier text, no export: $(& $why23l $exp23.LeftoverNone) | held open: $(& $why23l $exp23.Held), exports $($exp23.Held.Runs) | upload rule $upl23" }))
+
+# Export-StructuredCapture itself, in its own process, on a stand-in decoder class of the same name (the function then
+# compiles nothing): the decoder's counts reach the caller with the file written, and all of them still - with ok
+# false - when the file cannot be written. Where only the decode's file fails (its folder is missing) no file can be
+# left; where a read-only file stands in the decode's place, neither the decode nor the error JSON can replace it, and
+# it is removed.
+$esc23o = $null
+try {
+    $fnO = @("Get-DecodeTraceResult", "Write-DecodeErrorJson", "Export-StructuredCapture") | ForEach-Object {
+        $nm = $_; $d = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $nm }, $true)
+        if ($d) { $d.Extent.Text } else { throw "missing function $nm" } }
+    $dirO = Join-Path ([IO.Path]::GetTempPath()) ("ii-esc-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dirO | Out-Null
+    $childO = Join-Path $dirO "esc.ps1"
+    $bodyO = @(
+        '$ErrorActionPreference = "Continue"',
+        'Add-Type -TypeDefinition @"',
+        'public static class IIEtlDecoderV2 {',
+        '    public static string Decode(string etl, string guid, int max, string ver, bool keepAll) { return "{\"schema\":\"identity-inspector.pktmon/1\",\"agentVersion\":\"t\",\"status\":\"ok\",\"processTrace\":0,\"file\":{}}"; }',
+        '    public static int LastPackets { get { return 24; } }',
+        '    public static int LastOtherRecords { get { return 300; } }',
+        '    public static int LastNonEapol { get { return 3; } }',
+        '    public static int LastUntyped { get { return 2; } }',
+        '    public static int LastErrors { get { return 0; } }',
+        '    public static bool LastTruncated { get { return false; } }',
+        '    public static string LastFirstError { get { return null; } }',
+        '}',
+        '"@') + @($fnO) + @(
+        '$script:EtlDecoderSource = "not used"; $script:PktmonProviderGuid = "00000000-0000-0000-0000-000000000000"; $script:Version = "t"',
+        ('$dir = ''' + $dirO + ''''),
+        '$etl = Join-Path $dir "x.etl"; [IO.File]::WriteAllText($etl, "x")',
+        '$okFile = Join-Path $dir "pktmon.json"; $badFile = Join-Path (Join-Path $dir "missing") "pktmon.json"',
+        '$a = Export-StructuredCapture -Etl $etl -OutFile $okFile',
+        '$b = Export-StructuredCapture -Etl $etl -OutFile $badFile',
+        '$roFile = Join-Path $dir "readonly.json"; [IO.File]::WriteAllText($roFile, "old"); (Get-Item -LiteralPath $roFile).IsReadOnly = $true',
+        '$c = Export-StructuredCapture -Etl $etl -OutFile $roFile',
+        '[pscustomobject]@{ AOk = $a.ok; ADecoded = $a.decoded; ANon = $a.nonEapol; AUntyped = $a.untyped; APt = $a.processTrace; APackets = $a.packets; AFile = (Test-Path -LiteralPath $okFile)',
+        '    BOk = $b.ok; BDecoded = $b.decoded; BNon = $b.nonEapol; BUntyped = $b.untyped; BPt = $b.processTrace; BPackets = $b.packets; BErrors = $b.errors; BErr = "$($b.error)"; BFile = (Test-Path -LiteralPath $badFile)',
+        '    COk = $c.ok; CNon = $c.nonEapol; CFile = (Test-Path -LiteralPath $roFile) } | ConvertTo-Json -Compress')
+    Set-Content -LiteralPath $childO -Value ($bodyO -join "`r`n") -Encoding ASCII
+    $outO = @(& $trigExe -NoProfile -ExecutionPolicy Bypass -File $childO 2>&1 | ForEach-Object { "$_" })
+    $esc23o = ($outO | Where-Object { $_ -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json
+    if (-not $esc23o) { throw "no result: $($outO -join ' | ')" }
+    Remove-Item -LiteralPath $dirO -Recurse -Force -ErrorAction SilentlyContinue
+} catch { $esc23o = "error: $_" }
+Check "23o Export-StructuredCapture hands all the decoder's counts to the caller, also when its file cannot be written (ok false); a file it cannot replace is removed" (
+    $esc23o -isnot [string] -and $esc23o.AOk -eq $true -and $esc23o.ADecoded -eq $true -and $esc23o.ANon -eq 3 -and $esc23o.AUntyped -eq 2 -and $esc23o.APt -eq 0 -and $esc23o.APackets -eq 24 -and $esc23o.AFile -and
+    $esc23o.BOk -eq $false -and $esc23o.BDecoded -eq $true -and $esc23o.BNon -eq 3 -and $esc23o.BUntyped -eq 2 -and $esc23o.BPt -eq 0 -and $esc23o.BPackets -eq 24 -and $esc23o.BErrors -eq 0 -and
+    $esc23o.BErr -match 'could not be saved: ' -and $esc23o.BErr -notmatch 'Exception calling' -and -not $esc23o.BFile -and
+    $esc23o.COk -eq $false -and $esc23o.CNon -eq 3 -and -not $esc23o.CFile) (
+    $(if ($esc23o -is [string]) { $esc23o } else { "saved: ok $($esc23o.AOk), count $($esc23o.ANon), file $($esc23o.AFile) | not saved: ok $($esc23o.BOk), count $($esc23o.BNon), processTrace $($esc23o.BPt), packets $($esc23o.BPackets), file $($esc23o.BFile), '$($esc23o.BErr)' | read-only in its place: ok $($esc23o.COk), file left $($esc23o.CFile)" }))
+
+# The failsafe task: Register-NetFailsafe keeps the time its task fires (the messages name it), and only when the task
+# was registered; Remove-NetFailsafe is true only once the task is gone - an unregister that failed while the task is
+# still there is no success. Stand-ins for the scheduled-task cmdlets: nothing is scheduled on this machine.
+$fs23 = $null
+try {
+    $fs23 = & {
+        # The agent runs with 'Continue' (this test with 'Stop'): only an explicit -ErrorAction Stop makes a stand-in throw.
+        $ErrorActionPreference = 'Continue'
+        $script:RegFails23 = $false; $script:UnregFails23 = $false; $script:TaskThere23 = $true; $script:TrigAt23 = $null
+        $script:LookupFails23 = $false; $script:RegSettings23 = $null
+        function New-ScheduledTaskAction { param($Execute, $Argument) 'action' }
+        function New-ScheduledTaskTrigger { param([switch]$Once, $At) $script:TrigAt23 = $At; 'trigger' }
+        function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) 'principal' }
+        function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$StartWhenAvailable)
+            "battery=$([bool]$AllowStartIfOnBatteries),keep=$([bool]$DontStopIfGoingOnBatteries),whenAvailable=$([bool]$StartWhenAvailable)" }
+        function Register-ScheduledTask { [CmdletBinding()] param($TaskName, $Action, $Trigger, $Principal, $Settings, [switch]$Force)
+            $script:RegSettings23 = $Settings
+            if ($script:RegFails23) { Write-Error "Access is denied." } }
+        function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName)
+            if ($script:UnregFails23) { Write-Error "Access is denied." } else { $script:TaskThere23 = $false } }
+        # Like the real cmdlet: a task that is not there is an error with its own id, written as a non-terminating
+        # error - it throws only under -ErrorAction Stop; a lookup can also fail otherwise.
+        function Get-ScheduledTask { [CmdletBinding()] param($TaskName)
+            if ($script:TaskThere23) { return 'task' }
+            $id = if ($script:LookupFails23) { 'HRESULT 0x80070422' } else { 'CmdletizationQuery_NotFound_TaskName' }
+            $PSCmdlet.WriteError((New-Object System.Management.Automation.ErrorRecord ((New-Object Exception 'lookup'), $id, 'ObjectNotFound', $TaskName))) }
+        $script:FailsafeAt = $null
+        $n1 = Register-NetFailsafe -Minutes 5; $at1 = $script:FailsafeAt; $trig1 = $script:TrigAt23; $set1 = $script:RegSettings23
+        $script:FailsafeAt = $null; $script:RegFails23 = $true
+        $n2 = Register-NetFailsafe -Minutes 5; $at2 = $script:FailsafeAt
+        $script:RegFails23 = $false
+        $r1 = Remove-NetFailsafe -Name 'IdentityInspector-NetFailsafe'
+        $script:UnregFails23 = $true; $script:TaskThere23 = $true
+        $r2 = Remove-NetFailsafe -Name 'IdentityInspector-NetFailsafe'
+        $script:TaskThere23 = $false
+        $r3 = Remove-NetFailsafe -Name 'IdentityInspector-NetFailsafe'
+        $r4 = Remove-NetFailsafe -Name ''
+        $script:LookupFails23 = $true
+        $r5 = Remove-NetFailsafe -Name 'IdentityInspector-NetFailsafe'
+        [pscustomobject]@{ N1 = $n1; At1 = $at1; Trig1 = $trig1; Set1 = $set1; N2 = $n2; At2 = $at2; R1 = $r1; R2 = $r2; R3 = $r3; R4 = $r4; R5 = $r5 }
+    } 2>$null
+} catch { $fs23 = "error: $_" }
+$script:FailsafeAt = $null
+Check "23m Register-NetFailsafe registers its task to run on battery and as soon as it can, and keeps the time it fires only when the task was registered; Remove-NetFailsafe is true only once the task is gone" (
+    $fs23 -isnot [string] -and $fs23.N1 -eq 'IdentityInspector-NetFailsafe' -and $fs23.At1 -is [datetime] -and $fs23.At1 -eq $fs23.Trig1 -and
+    [Math]::Abs(($fs23.At1 - (Get-Date).AddMinutes(5)).TotalSeconds) -lt 60 -and $null -eq $fs23.N2 -and $null -eq $fs23.At2 -and
+    $fs23.Set1 -eq 'battery=True,keep=True,whenAvailable=True' -and
+    $fs23.R1 -eq $true -and $fs23.R2 -eq $false -and $fs23.R3 -eq $true -and $fs23.R4 -eq $true -and $fs23.R5 -eq $false) (
+    $(if ($fs23 -is [string]) { $fs23 } else { "registered: $($fs23.N1) at $($fs23.At1) (trigger $($fs23.Trig1)) | refused: '$($fs23.N2)', time '$($fs23.At2)' | removed: $($fs23.R1) | failed, still there: $($fs23.R2) | failed, gone: $($fs23.R3) | no name: $($fs23.R4) | lookup failed: $($fs23.R5) | settings: $($fs23.Set1)" }))
+
+# Before the pre-flight: a packets text an earlier run left stays (an earlier failed upload may still need it); one that
+# another program holds open stops the run there, before anything on the device changes, with no file of its own to
+# delete. The helpers on a folder whose name holds brackets (a wildcard character for -Path): Test-LeftoverTextHeld
+# changes nothing, Remove-LeftoverText removes the text and says whether it is gone.
+$lt23 = $null
+try {
+    $blkN23 = Get-AgentBlock23 -From '# A packets text an earlier run left stays until' -To '# -- Pre-flight scan'
+    $sbN23 = [scriptblock]::Create($blkN23)
+    $ld23 = Join-Path ([IO.Path]::GetTempPath()) ("ii-left-[1]-" + [guid]::NewGuid().ToString("N"))
+    [void][IO.Directory]::CreateDirectory($ld23)
+    $lf23 = Join-Path $ld23 "8021x-packets.txt"
+    $runN23 = {
+        $script:Stop23 = $null
+        [void](& {
+            Set-Item -Path Function:\Stop-AgentRun -Value $stopStub23
+            $TxtFile = $lf23
+            try { & $sbN23 } catch { if ("$_" -ne 'AGENT-STOP') { throw } }
+        } 6>&1)
+        [pscustomobject]@{ Stop = $script:Stop23; There = (Test-Path -LiteralPath $lf23) }
+    }
+    $none = & $runN23
+    [IO.File]::WriteAllText($lf23, 'earlier run')
+    $there = & $runN23
+    $body = [IO.File]::ReadAllText($lf23)
+    (Get-Item -LiteralPath $lf23).IsReadOnly = $true
+    $ro = & $runN23
+    $roGone = Remove-LeftoverText -Path $lf23
+    $roLeft = Test-Path -LiteralPath $lf23
+    [IO.File]::WriteAllText($lf23, 'earlier run')
+    $fsN = [IO.File]::Open($lf23, 'Open', 'Read', 'Read')
+    try {
+        $held = & $runN23
+        $heldTest = Test-LeftoverTextHeld -Path $lf23
+        $heldGone = Remove-LeftoverText -Path $lf23
+        $heldLeft = Test-Path -LiteralPath $lf23
+    } finally { $fsN.Dispose() }
+    $freeTest = Test-LeftoverTextHeld -Path $lf23
+    $freeGone = Remove-LeftoverText -Path $lf23
+    $freeLeft = Test-Path -LiteralPath $lf23
+    $lt23 = [pscustomobject]@{ None = $none; There = $there; Body = $body; ReadOnly = $ro; RoGone = $roGone; RoLeft = $roLeft
+                               Held = $held; HeldTest = $heldTest; HeldGone = $heldGone; HeldLeft = $heldLeft
+                               FreeTest = $freeTest; FreeGone = $freeGone; FreeLeft = $freeLeft }
+    Remove-Item -LiteralPath $ld23 -Recurse -Force -ErrorAction SilentlyContinue
+    $script:Stop23 = $null
+} catch { $lt23 = "error: $_" }
+$iTxt23 = $agentText.IndexOf('$TxtFile        = Join-Path $OutputDir "8021x-packets.txt"')
+$iHeld23 = $agentText.IndexOf('if (Test-LeftoverTextHeld -Path $TxtFile) {')
+$iPf23 = $agentText.IndexOf('$script:PreflightData = Invoke-PreFlight')
+$placed23 = $iTxt23 -gt 0 -and $iHeld23 -gt $iTxt23 -and $iHeld23 -lt $iPf23 -and $agentText.IndexOf('if (Test-LeftoverTextHeld -Path $TxtFile) {', $iHeld23 + 1) -lt 0
+Check "23n before the pre-flight, an earlier run's packets text stays and one held open stops the run with no file to delete; the helpers hold on a folder whose name has brackets" (
+    $lt23 -isnot [string] -and $blkN23.Length -gt 0 -and $placed23 -and
+    -not $lt23.None.Stop -and -not $lt23.There.Stop -and $lt23.There.There -and $lt23.Body -eq 'earlier run' -and
+    -not $lt23.ReadOnly.Stop -and $lt23.ReadOnly.There -and $lt23.RoGone -and -not $lt23.RoLeft -and
+    $lt23.Held.Stop -and $lt23.Held.Stop.Reason -match 'cannot be replaced' -and @($lt23.Held.Stop.Files | Where-Object { $_ }).Count -eq 0 -and $lt23.Held.There -and
+    $lt23.HeldTest -eq $true -and $lt23.HeldGone -eq $false -and $lt23.HeldLeft -and
+    $lt23.FreeTest -eq $false -and $lt23.FreeGone -eq $true -and -not $lt23.FreeLeft) (
+    $(if ($lt23 -is [string]) { $lt23 } else { "placed $placed23 | none: stop $([bool]$lt23.None.Stop) | earlier text: stop $([bool]$lt23.There.Stop), kept $($lt23.There.There) | read-only: stop $([bool]$lt23.ReadOnly.Stop), removable $($lt23.RoGone) | held: $(if ($lt23.Held.Stop) { $lt23.Held.Stop.Reason } else { 'no stop' }), files $(@($lt23.Held.Stop.Files | Where-Object { $_ }).Count), test $($lt23.HeldTest), removed $($lt23.HeldGone) | free: test $($lt23.FreeTest), removed $($lt23.FreeGone)" }))
+
+# ProcessTrace's result is read from the head of a decode only: 0 and a failure code come back as numbers; an error
+# decode, a missing field, or the field further in (inside "file") come back as nothing.
+$dh23 = '{"schema":"identity-inspector.pktmon/1","agentVersion":"5.59.0","status":"ok","processTrace":'
+$k23 = @(
+    (Get-DecodeTraceResult -Json ($dh23 + '0,"file":{"x":1},"events":[]}')),
+    (Get-DecodeTraceResult -Json ($dh23 + '1223,"file":{"x":1}}')),
+    (Get-DecodeTraceResult -Json '{"schema":"identity-inspector.pktmon/1","agentVersion":"5.59.0","status":"error","error":"x"}'),
+    (Get-DecodeTraceResult -Json '{"schema":"identity-inspector.pktmon/1","file":{"processTrace":0}}'),
+    (Get-DecodeTraceResult -Json ''))
+Check "23k Get-DecodeTraceResult reads ProcessTrace's result from the head of a decode only" (
+    $k23[0] -eq 0 -and $null -ne $k23[0] -and $k23[1] -eq 1223 -and $null -eq $k23[2] -and $null -eq $k23[3] -and $null -eq $k23[4]) (
+    "ok: $($k23[0]) | failed: $($k23[1]) | error decode: '$($k23[2])' | inside file: '$($k23[3])' | empty: '$($k23[4])'")
+
+# Both restores, run twice on stand-in logs: the first call puts back exactly what the agent changed and names the
+# logs it could not turn off (an empty entry is skipped); the second changes nothing. A CAPI2 log that cannot be read
+# is said, not skipped.
+$r23r = $null
+try {
+    $script:Saves23 = New-Object System.Collections.ArrayList
+    $r23r = & {
+        # The agent runs with 'Continue' (this test with 'Stop'): only an explicit -ErrorAction Stop makes a stand-in throw.
+        $ErrorActionPreference = 'Continue'
+        function New-FakeLog23 {
+            param([string]$Name, [bool]$Enabled, [long]$Max, [bool]$Fail)
+            $o = [pscustomobject]@{ LogName = $Name; IsEnabled = $Enabled; MaximumSizeInBytes = $Max; Fail = $Fail }
+            $o | Add-Member -MemberType ScriptMethod -Name SaveChanges -Value {
+                if ($this.Fail) { throw "Access is denied." }
+                [void]$script:Saves23.Add("$($this.LogName):$($this.IsEnabled):$($this.MaximumSizeInBytes)")
+            }
+            $o
+        }
+        $fakeLogs = @{
+            "Microsoft-Windows-CAPI2/Operational" = (New-FakeLog23 "CAPI2" $true 67108864 $false)
+            "LogA" = (New-FakeLog23 "LogA" $true 1048576 $false)
+            "LogB" = (New-FakeLog23 "LogB" $true 1048576 $true)
+        }
+        function Get-WinEvent {
+            [CmdletBinding()] param([string]$ListLog)
+            if ($fakeLogs.ContainsKey($ListLog)) { return $fakeLogs[$ListLog] }
+            if ($ErrorActionPreference -eq 'Stop') { throw "There is not an event log that matches $ListLog." }
+        }
+        $script:Capi2WasDisabled = $true; $script:Capi2OrigMaxBytes = [long]1048576
+        $script:SupplicantLogsEnabled = @("LogA", $null, "LogB", "LogMissing")
+        $o1 = (& { Restore-Capi2Log; Restore-SupplicantLogs }) 6>&1 | Out-String
+        $s1 = @($script:Saves23) -join ','
+        $o2 = (& { Restore-Capi2Log; Restore-SupplicantLogs }) 6>&1 | Out-String
+        $clear = (-not $script:Capi2WasDisabled -and $null -eq $script:Capi2OrigMaxBytes -and @($script:SupplicantLogsEnabled).Count -eq 0)
+        $fakeLogs.Remove("Microsoft-Windows-CAPI2/Operational")
+        $script:Capi2WasDisabled = $true; $script:Capi2OrigMaxBytes = $null
+        $o3 = (& { Restore-Capi2Log }) 6>&1 | Out-String
+        [pscustomobject]@{ O1 = $o1; S1 = $s1; O2 = $o2; S2 = @($script:Saves23).Count; Clear = $clear; O3 = $o3 }
+    }
+} catch { $r23r = [pscustomobject]@{ O1 = "error: $_"; S1 = ""; O2 = ""; S2 = -1; Clear = $false; O3 = "" } }
+Check "23e the restores put back exactly what the agent changed, name the logs they could not turn off, do nothing the second time, and say when CAPI2 cannot be read" (
+    $r23r.S1 -eq 'CAPI2:False:67108864,CAPI2:False:1048576,LogA:False:1048576' -and $r23r.O1 -match 'restored \(disabled\) - 1 log' -and
+    $r23r.O1 -match 'Could not disable these logs again: LogB, LogMissing\.' -and $r23r.S2 -eq 3 -and -not $r23r.O2.Trim() -and $r23r.Clear -and
+    $r23r.O3 -match 'CAPI2 logging could not be disabled again') (
+    "saves: $($r23r.S1) | first: $(($r23r.O1 -replace '\s+', ' ').Trim()) | second: $(($r23r.O2 -replace '\s+', ' ').Trim()) | cleared $($r23r.Clear) | unreadable: $(($r23r.O3 -replace '\s+', ' ').Trim())")
+
+# With the filters verified back, the fallback restore script is deleted; a restore that could not be confirmed keeps it.
+$rs23 = Join-Path ([IO.Path]::GetTempPath()) ("ii-restore-" + [guid]::NewGuid().ToString("N") + ".ps1")
+$rs23b = Join-Path ([IO.Path]::GetTempPath()) ("ii-restore-" + [guid]::NewGuid().ToString("N") + ".ps1")
+Set-Content -LiteralPath $rs23 -Value "# test"; Set-Content -LiteralPath $rs23b -Value "# test"
+Set-FakeFilters @("$own -d 0x888E")
+$st23 = New-TestState $sp; $st23.RestoreScript = $rs23
+[void]((Restore-PktmonFilters -Pktmon 'FakePktmon' -State $st23 -OwnFilter $own) 6>&1)
+$gone23 = (-not (Test-Path -LiteralPath $rs23)) -and $null -eq $st23.RestoreScript
+$script:FakeDrop = 'SenseNdr -d 0x88CC'; Set-FakeFilters @("$own -d 0x888E")
+$st23b = New-TestState $sp; $st23b.RestoreScript = $rs23b
+[void]((Restore-PktmonFilters -Pktmon 'FakePktmon' -State $st23b -OwnFilter $own) 6>&1)
+$script:FakeDrop = ''
+$kept23 = (Test-Path -LiteralPath $rs23b) -and $st23b.RestoreScript -eq $rs23b
+Remove-Item -LiteralPath $rs23, $rs23b -Force -ErrorAction SilentlyContinue
+Check "23f the fallback restore script goes once the filters are verified back, and stays when the restore could not be confirmed" (
+    $st23.Verified -and $gone23 -and -not $st23b.Verified -and $kept23) "verified $($st23.Verified), deleted $gone23 | not verified $(-not $st23b.Verified), kept $kept23"
 
 Write-Host ""
 if ($script:fail -eq 0) { Write-Host "ALL AGENT LOGIC TESTS PASS ($($script:pass) checks, PowerShell $($PSVersionTable.PSVersion))" -ForegroundColor Green; exit 0 }
