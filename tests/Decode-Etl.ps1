@@ -26,8 +26,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($AgentPath, [re
 $assign = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
 $src  = @($assign | Where-Object { $_.Left.Extent.Text -eq '$script:EtlDecoderSource' })[0].Right.Expression.Value
 $guid = @($assign | Where-Object { $_.Left.Extent.Text -eq '$script:PktmonProviderGuid' })[0].Right.Expression.Value
-if (-not ("IIEtlDecoderV1" -as [type])) { Add-Type -TypeDefinition $src -Language CSharp }
-$json = [IIEtlDecoderV1]::Decode((Resolve-Path $Etl).Path, $guid, 0, "Decode-Etl", [bool]$KeepAllPackets)
+if (-not ("IIEtlDecoderV2" -as [type])) { Add-Type -TypeDefinition $src -Language CSharp }
+$json = [IIEtlDecoderV2]::Decode((Resolve-Path $Etl).Path, $guid, 0, "Decode-Etl", [bool]$KeepAllPackets)
 [System.IO.File]::WriteAllText($Out, $json, (New-Object System.Text.UTF8Encoding $false))
 Write-Host ("Decoded {0}: {1} packet record(s), {2} other pktmon record(s), {3} decode error(s) -> {4}" -f $Etl,
-    [IIEtlDecoderV1]::LastPackets, [IIEtlDecoderV1]::LastOtherRecords, [IIEtlDecoderV1]::LastErrors, $Out)
+    [IIEtlDecoderV2]::LastPackets, [IIEtlDecoderV2]::LastOtherRecords, [IIEtlDecoderV2]::LastErrors, $Out)

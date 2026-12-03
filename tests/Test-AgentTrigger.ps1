@@ -22,7 +22,7 @@ $tokens = $null; $perr = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($AgentPath, [ref]$tokens, [ref]$perr)
 if ($perr -and $perr.Count) { $perr | ForEach-Object { Write-Host ("PARSE ERROR line " + $_.Extent.StartLineNumber + ": " + $_.Message) -ForegroundColor Red }; exit 1 }
 $want = @("Get-TriggerTargets", "Compare-SsidName", "Measure-WlanAttempt", "Get-WlanAttemptSince", "Get-EventDataMap",
-          "Measure-WlanTriggerEvents", "Get-WlanTriggerCounts", "Get-WifiTriggerHint", "Get-ManualWifiProfiles")
+          "Measure-WlanTriggerEvents", "Get-WlanTriggerCounts", "Get-WifiTriggerHint", "Get-ManualWifiProfiles", "Get-WasOnTargetLine")
 foreach ($d in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)) {
     . ([scriptblock]::Create($d.Extent.Text))
 }
@@ -115,9 +115,12 @@ Check "T3 a 26 s first login: waited for past 20 s - no adapter restart cutting 
 $r = Invoke-Trigger @(, @($corp)) "corp.example.com" { Login 1 "CORP-SSID" "Corp WiFi" -Takes 26; $script:failFrom = 20; $script:failTo = 24 }
 Check "T4 the same with the log unreadable from 20 to 24 s: the last good read keeps the login open" ($r.Bounces -eq 0 -and $r.Out -like "*802.1X already re-authenticated*") $r.Out
 
-# 5. Failing on the target (it was on it before): Windows keeps trying - no adapter restart, the attempts are captured.
+# 5. Failing on the target (it was on it before): Windows keeps trying - no adapter restart, the attempts are captured. The
+#    line says what Windows logged (v5.58): it read "it is re-authenticating" over logins the wait had seen fail.
 $r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { foreach ($b in 1, 8, 15, 22) { Ev $b 8000 "CORP-SSID" "Corp WiFi"; Ev ($b + 0.5) 12011 "CORP-SSID" ""; Ev ($b + 2) 12013 "CORP-SSID" ""; Ev ($b + 2.1) 8002 "CORP-SSID" "Corp WiFi" } }
-Check "T5 failing on the target it was on: no adapter restart (it is re-authenticating)" ($r.Bounces -eq 0 -and $r.Netsh -eq 0 -and $r.Out -like "*re-authenticating*") $r.Out
+Check "T5 failing on the target it was on: no adapter restart, and the line counts the failed logins - not 'it is re-authenticating'" (
+    $r.Bounces -eq 0 -and $r.Netsh -eq 0 -and $r.Out -notlike "*re-authenticating*" -and
+    $r.Out -match "\[\*\] Wi-Fi was on target 'CORP-SSID' before the restart\. Windows started the 802\.1X login 3 times since the restart and none succeeded - the attempts are in the capture, and the report says why\.") $r.Out
 
 # 6. A readable hotspot, and Windows did not try the EAP-TLS network: no adapter restart (v5.50) - it would run the same
 #    choice again - and the operator is told what to do.
@@ -198,8 +201,9 @@ Check "T17 an unreadable profile in use whose login fails: no netsh to the reada
 # 18. The same device was on that network before the restart (NLA showed its SSID): the shortcut applies - Windows'
 #     log tied the SSID to the profile - and the line does not claim EAP-TLS.
 $r = Invoke-Trigger @(, @($corp, $branch)) "BRANCH-SSID" { foreach ($b in 1, 8, 15) { & $fail17 $b } }
-Check "T18 it was on the unreadable profile's network (its SSID learnt from the log): no adapter restart, and no EAP-TLS claim" (
-    $r.Bounces -eq 0 -and $r.Netsh -eq 0 -and $r.Out -like "*'BRANCH-SSID', the network of a profile the agent could not read*" -and $r.Out -notlike "*EAP-TLS*") $r.Out
+Check "T18 it was on the unreadable profile's network (its SSID learnt from the log): no adapter restart, no EAP-TLS claim, and the failed logins said (v5.58)" (
+    $r.Bounces -eq 0 -and $r.Netsh -eq 0 -and $r.Out -like "*'BRANCH-SSID', the network of a profile the agent could not read*" -and $r.Out -notlike "*EAP-TLS*" -and
+    $r.Out -match "no adapter restart\. Windows started the 802\.1X login 3 times since the restart and none succeeded") $r.Out
 # 19. After the adapter restart one read works, then the log fails; NLA shows a hotspot: Wi-Fi is up - no netsh.
 $r = Invoke-Trigger @(, @($corp, $hotspot)) "" { $script:failFrom = 25; $script:failTo = 90; $script:nla = { param($s) if ($s -ge 28) { "PhoneHotspot" } else { "" } } }
 Check "T19 the log failing after one good read: NLA's name still counts - no netsh while the device is on a network" ($r.Bounces -eq 1 -and $r.Netsh -eq 0) $r.Out
@@ -340,6 +344,77 @@ Check "T44 two adapters on two other networks, NLA on the first: not an unreadab
 $r = Invoke-Trigger @(, @($corp, $guestU, $guestP)) "" { Ev 1 8000 "CORP-SSID" "Corp WiFi" $ifA; Ev 1.5 12011 "CORP-SSID" "" $ifA; Ev 3 12013 "CORP-SSID" "" $ifA; Ev 3.1 8002 "CORP-SSID" "Corp WiFi" $ifA
     Ev 4 8000 "Guest" "Guest-PSK" $ifB; Ev 5.5 8001 "Guest" "Guest-PSK" $ifB; $script:nla = { param($s) if ($s -ge 6 -and $s -lt 18) { "Guest" } else { "" } } }
 Check "T45 another profile's connection named like an unreadable profile does not keep netsh away: restart, then netsh" ($r.Bounces -eq 1 -and $r.Netsh -eq 1) $r.Out
+
+# The device was on a target before the restart and no login came back: the line says what Windows logged since the restart
+# (v5.58) - "it is re-authenticating; the handshake is being captured" only while a login is still running. The decisions do
+# not change: no adapter restart in any of these.
+# 46. One login that fails seconds after the restart, and no other: after an EAP failure Windows blocks the network for minutes.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 6 8000 "CORP-SSID" "Corp WiFi"; Ev 12.5 12011 "CORP-SSID" ""; Ev 12.7 12013 "CORP-SSID" ""; Ev 13.3 8002 "CORP-SSID" "Corp WiFi" }
+Check "T46 on the target before, one failed login and no other (Windows blocks the network): no adapter restart, and the line says the login failed - not 're-authenticating'" (
+    $r.Bounces -eq 0 -and $r.Netsh -eq 0 -and $r.Out -notlike "*re-authenticating*" -and
+    $r.Out -match "\[\*\] Wi-Fi was on target 'CORP-SSID' before the restart\. Windows started the 802\.1X login 1 time since the restart and none succeeded - the attempt is in the capture") $r.Out
+# 47. Control: a login still running when the wait ends (45 s) - 're-authenticating' is true there.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 2 8000 "CORP-SSID" "Corp WiFi"; Ev 2.5 12011 "CORP-SSID" "" }
+Check "T47 control: a login still running when the wait ends - 'it is re-authenticating; the handshake is being captured', waited for to 45 s" (
+    $r.Bounces -eq 0 -and $r.Out -match "\[\+\] Wi-Fi was on target 'CORP-SSID' before the restart - it is re-authenticating; the handshake is being captured\." -and $r.EndedAt -ge 44) "$($r.Out) / +$($r.EndedAt)s"
+# 48. Nothing logged since the restart (the log readable): Windows has not tried - the line says so, counting the seconds from
+#     the WLAN service restart (6 s before the wait began, as a slow service start makes it), not from the wait's start.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { $script:WlanRestartAt = $script:t0.AddSeconds(-6) }
+Check "T48 on the target before and nothing logged since the restart: the line says Windows logged no new attempt in the 26 s since the restart - not 're-authenticating'" (
+    $r.Bounces -eq 0 -and $r.Netsh -eq 0 -and $r.Out -match "Windows logged no new connection attempt to it in the 26 s since the restart" -and $r.Out -notlike "*re-authenticating*") $r.Out
+# 49. Windows' log cannot be read at all: the line claims nothing.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { $script:failFrom = 0; $script:failTo = 999 }
+Check "T49 on the target before and the log unreadable throughout: the line says the log could not be read - no login claimed" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows' Wi-Fi log could not be read to say whether it reconnected" -and $r.Out -notlike "*re-authenticating*" -and $r.Out -notlike "*none succeeded*") $r.Out
+# 50. A connection that failed before 802.1X (8000 -> 8002): no login began.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 3 8000 "CORP-SSID" "Corp WiFi"; Ev 4 8002 "CORP-SSID" "Corp WiFi" }
+Check "T50 on the target before, a connection that failed before 802.1X: the line says Windows never reached the 802.1X login" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows tried to connect 1 time since the restart but never reached the 802\.1X login" -and $r.Out -notlike "*re-authenticating*") $r.Out
+# 51. A login running at the last good read, then the log fails until the wait ends: that read is not stated as now - the
+#     login may have failed since.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 2 8000 "CORP-SSID" "Corp WiFi"; Ev 2.5 12011 "CORP-SSID" ""; $script:failFrom = 30; $script:failTo = 999 }
+Check "T51 a login running at the last good read, the later reads failing: the log could not be read, a login was in progress at its last read - not 're-authenticating'" (
+    $r.Bounces -eq 0 -and $r.Out -match "could not be read at the end of the wait; at its last read an 802\.1X login was in progress" -and $r.Out -notlike "*re-authenticating*") $r.Out
+# 52. A failed login was read, then the later reads fail: a retry after it would be unseen - the line does not say 'none succeeded'.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 3 8000 "CORP-SSID" "Corp WiFi"; Ev 3.5 12011 "CORP-SSID" ""; Ev 4 12013 "CORP-SSID" ""; Ev 4.1 8002 "CORP-SSID" "Corp WiFi"
+    $script:failFrom = 15; $script:failTo = 999 }
+Check "T52 a failed login read before the log started failing: the line says the log could not be read - not 'none succeeded'" (
+    $r.Bounces -eq 0 -and $r.Out -match "could not be read" -and $r.Out -notlike "*none succeeded*" -and $r.Out -notlike "*re-authenticating*") $r.Out
+# 53. A login Windows gives up without a 12013 (12011, then 8002 "cancelled" - it waits for the user to trust the server): counted.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 6 8000 "CORP-SSID" "Corp WiFi"; Ev 8 12011 "CORP-SSID" ""; Ev 9 8002 "CORP-SSID" "Corp WiFi" }
+Check "T53 a login ended by 8002 alone: the line counts it as a failed 802.1X login - not 'never reached the 802.1X login'" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows started the 802\.1X login 1 time since the restart and none succeeded" -and $r.Out -notlike "*never reached*") $r.Out
+# 54. A connection still associating when the wait ends (its 8000, no 802.1X yet, through 45 s): not "re-authenticating".
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 2 8000 "CORP-SSID" "Corp WiFi" }
+Check "T54 a connection still associating at 45 s: the line says Windows is still connecting, its 802.1X login not begun - not 're-authenticating'" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows is still connecting - its 802\.1X login had not begun when the wait ended" -and $r.Out -notlike "*re-authenticating*" -and $r.EndedAt -ge 44) "$($r.Out) / +$($r.EndedAt)s"
+# 55. A login that starts in the wait's last second (after its last read): the read right before the line sees it.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 19.4 8000 "CORP-SSID" "Corp WiFi"; Ev 19.6 12011 "CORP-SSID" "" }
+Check "T55 a login that starts in the wait's last second: the line sees it (re-authenticating) - not 'no new connection attempt'" (
+    $r.Bounces -eq 0 -and $r.Out -like "*it is re-authenticating; the handshake is being captured*" -and $r.Out -notlike "*no new connection attempt*") $r.Out
+# 56. Two EAP-TLS profiles: the device was on one, and Windows tried the other and failed. The count names no network.
+$lab = @{ ssid = "Corp Lab"; ssids = @("LAB-SSID"); eapType = 13; oneXEnabled = $true }
+$r = Invoke-Trigger @(, @($corp, $lab)) "CORP-SSID" { Ev 5 8000 "LAB-SSID" "Corp Lab"; Ev 6 12011 "LAB-SSID" ""; Ev 7 12013 "LAB-SSID" ""; Ev 7.1 8002 "LAB-SSID" "Corp Lab" }
+Check "T56 two EAP-TLS profiles, the other one tried and failed: the line counts the login without pinning it on the network the device was on" (
+    $r.Bounces -eq 0 -and $r.Out -match "Wi-Fi was on target 'CORP-SSID' before the restart\. Windows started the 802\.1X login 1 time since the restart and none succeeded" -and $r.Out -notmatch "login there") $r.Out
+# 57. A connection whose event names no network (its EventData empty): no claim that Windows did not try.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 3 8000 "" "" }
+Check "T57 a connection whose event names no network: the line says what happened cannot be told - not 'no new connection attempt'" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows logged 1 event since the restart that names no network, so what happened on it cannot be told" -and $r.Out -notlike "*no new connection attempt*") $r.Out
+# 58. Windows tries a PEAP network (not a target) and fails, and nothing on the EAP-TLS network: its login is not counted.
+$homePeap = @{ ssid = "Home PEAP"; ssids = @("HOME"); eapType = 25; oneXEnabled = $true }
+$r = Invoke-Trigger @(, @($corp, $homePeap)) "CORP-SSID" { Ev 3 8000 "HOME" "Home PEAP"; Ev 4 12011 "HOME" ""; Ev 5 12013 "HOME" ""; Ev 5.1 8002 "HOME" "Home PEAP" }
+Check "T58 another network's failed 802.1X login (a PEAP profile) is not counted: the line says no new attempt to the EAP-TLS network" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows logged no new connection attempt to it" -and $r.Out -notlike "*started the 802.1X login*") $r.Out
+# 59. The loop's reads work, the read right before the line fails: the loop's older read is not stated as now.
+$r = Invoke-Trigger @(, @($corp)) "CORP-SSID" { Ev 3 8000 "CORP-SSID" "Corp WiFi"; Ev 3.5 12011 "CORP-SSID" ""; Ev 4 12013 "CORP-SSID" ""; Ev 4.1 8002 "CORP-SSID" "Corp WiFi"
+    $script:failFrom = 20; $script:failTo = 999 }
+Check "T59 only the read right before the line fails: the line says the log could not be read - not the loop's 'none succeeded'" (
+    $r.Bounces -eq 0 -and $r.Out -match "could not be read to say whether it reconnected" -and $r.Out -notlike "*none succeeded*") $r.Out
+# 60. Windows connects to another network in the wait's last second (after its last read): the line says so.
+$r = Invoke-Trigger @(, @($corp, @{ ssid = "Guest-PSK"; ssids = @("Guest"); eapType = 0; oneXEnabled = $false })) "CORP-SSID" { Ev 19.4 8000 "Guest" "Guest-PSK"; Ev 19.7 8001 "Guest" "Guest-PSK" }
+Check "T60 another network connected in the wait's last second: the line names it - not 'in case it reconnects later'" (
+    $r.Bounces -eq 0 -and $r.Out -match "Windows connected to 'Guest' since the restart instead, and logged no attempt to connect to it" -and $r.Out -notlike "*reconnects later*") $r.Out
 
 Write-Host ""
 if ($script:fail -eq 0) { Write-Host "ALL AGENT TRIGGER TESTS PASS ($($script:pass) checks, PowerShell $($PSVersionTable.PSVersion))" -ForegroundColor Green; exit 0 }

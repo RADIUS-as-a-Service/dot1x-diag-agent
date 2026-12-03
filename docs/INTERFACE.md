@@ -48,11 +48,15 @@ was refused; the agent then tells the user to get a new link instead of retrying
 ## Files the agent writes
 
 In the output folder (default `%TEMP%\8021x-capture`): `8021x.etl`, its text export `8021x-packets.txt`, `preflight-<ts>.json`,
-`events-<ts>.json`, `pktmon-<ts>.json`, and `restore-pktmon-filters.ps1` when another tool's pktmon filters were saved.
-After a successful upload these files are deleted.
+`events-<ts>.json`, `pktmon-<ts>.json`, and `restore-pktmon-filters.ps1` when another tool's pktmon filters were saved
+(deleted again once those filters are verified back). After a successful upload these files are deleted, and so are
+this run's files when the agent stops before sending anything - for example a capture it could not confirm to hold
+802.1X frames only, which is never uploaded. They are kept when the upload fails or is not wanted
+(`-Local`, `-OfflineMode`, no upload key) and when the run is interrupted.
 
 When the upload fails or is not wanted (`-OfflineMode`), a results ZIP `IdentityInspector-results-<computer>-<run>.zip`
 for email is saved there too. After a failed upload in a run started with `-Code`, `IdentityInspector.config.json`
 (which holds the upload key) is left beside the capture so `-UploadCapture` can send it later; a successful
 `-UploadCapture` deletes it. On a USB stick (`-Prepare`), the settings file and a `README.txt` are written beside the
-script, and a capture run there saves its results ZIP beside the script.
+script, and a capture run there saves its results ZIP beside the script (in the output folder when the stick cannot be
+written) and then deletes its loose copies.
