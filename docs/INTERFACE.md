@@ -51,7 +51,8 @@ In the output folder (default `%TEMP%\8021x-capture`): `8021x.etl`, its text exp
 `events-<ts>.json`, `pktmon-<ts>.json`, and `restore-pktmon-filters.ps1` when another tool's pktmon filters were saved
 (deleted again once those filters are verified back). After a successful upload these files are deleted, and so are
 this run's files when the agent stops before sending anything - for example a capture it could not confirm to hold
-802.1X frames only, which is never uploaded. They are kept when the upload fails or the run is interrupted.
+802.1X frames only, which is never uploaded. They are kept when the upload fails or is not wanted
+(`-Local`, `-OfflineMode`, no upload key) and when the run is interrupted.
 
 When the upload fails or is not wanted (`-OfflineMode`), a results ZIP `IdentityInspector-results-<computer>-<run>.zip`
 for email is saved there too. After a failed upload in a run started with `-Code`, `IdentityInspector.config.json`

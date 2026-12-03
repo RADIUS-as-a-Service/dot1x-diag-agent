@@ -42,8 +42,8 @@ the device), `-WatchMinutes` (capture until a login is slow) and `-NoTrigger` (p
   - 802.1X (EAPOL) frames only, from every network adapter, with the MAC addresses in them: the EAP identity and the
     certificates of the login, and the key handshake of each Wi-Fi network the device joins or hosts during the
     capture (for a network with a shared password, it can be used to guess that password offline). pktmon is
-    filtered to 802.1X traffic: if the filter cannot be set, the agent stops before capturing, and a capture that
-    holds anything else is deleted, not sent.
+    filtered to 802.1X traffic: if the filter cannot be set, the agent stops before capturing, and a capture it
+    makes that holds anything else is deleted, not sent.
   - This device's certificates and trusted root certificates; the names and settings of all saved Wi-Fi networks,
     and the wired 802.1X profiles.
   - The network adapters, with their MAC and IP addresses, the network drivers installed, and whether another tool,
@@ -60,10 +60,11 @@ the device), `-WatchMinutes` (capture until a login is slow) and `-NoTrigger` (p
   (production and test) are written into this script; a code or a settings file can only choose between them, never
   name another one. See [docs/INTERFACE.md](docs/INTERFACE.md). The analysis server checks the login's certificates
   for revocation with the OCSP responders they name, and may download their issuing CAs' certificates from the
-  addresses they name; those requests carry no more than the certificates' serial numbers and issuers.
+  addresses they name; those requests carry no more than the certificates' serial numbers and issuers. No personal data is shared or
+  sold.
 - **Data controller:** glueckkanja AG. Retention: 90 days after upload. The agent deletes the files it saved on the
-  device after a successful upload, and when it stops before sending anything; they are kept if the upload fails (for
-  manual delivery) or if the run is interrupted. A results file made for a computer without internet is kept and
+  device after a successful upload, and when it stops before sending anything. It keeps them when the upload fails or
+  is not wanted (`-Local`, `-OfflineMode`, or no upload key) and when the run is interrupted. A results file made for a computer without internet is kept and
   marked as sent.
 
 The agent shows a notice before it captures. To start a new login it restarts the 802.1X services (EapHost,
